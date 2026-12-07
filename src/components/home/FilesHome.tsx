@@ -51,7 +51,12 @@ export function FilesHome({ onOpenFile, onNewFile }: FilesHomeProps) {
             setFiles(list);
         } catch (err) {
             console.error('Failed to load files:', err);
-            setError('Could not access your mind maps folder. Please check your folder settings.');
+            const msg = String((err as Error)?.message ?? err);
+            setError(
+                /EPERM|EACCES|operation not permitted/i.test(msg)
+                    ? 'MindMap was denied access to your mind maps folder. Grant it access under System Settings \u203a Privacy & Security \u203a Files and Folders, or pick a different folder in Settings.'
+                    : 'Could not access your mind maps folder. Please check your folder settings.',
+            );
         } finally {
             setIsLoading(false);
         }

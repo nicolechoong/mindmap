@@ -6,6 +6,7 @@ import { IconArrowLeft, IconSettings } from './components/common/SimpleIcon';
 import { ShortcutsModal } from './components/shortcuts/ShortcutsModal';
 import { SettingsModal } from './components/settings/SettingsModal';
 import { CalendarPanel } from './components/calendar/CalendarPanel';
+import { ScheduleModal } from './components/schedule/ScheduleModal';
 import { FilesHome } from './components/home/FilesHome';
 import { useKeyboard } from './hooks/useKeyboard';
 import { useMenuActions } from './hooks/useMenuActions';
@@ -51,12 +52,13 @@ export function App() {
     useKeyboard();
 
     const toggleTheme = useCallback(() => {
-        setTheme((prev) => {
-            const next = prev === 'light' ? 'dark' : 'light';
-            document.documentElement.setAttribute('data-theme', next);
-            return next;
-        });
-    }, []);
+        const next = theme === 'light' ? 'dark' : 'light';
+        setTheme(next);
+        document.documentElement.setAttribute('data-theme', next);
+        // Persist, so ⌘⇧T survives a restart the same way the Settings panel does.
+        setAppSettings({ theme: next });
+        window.electronAPI.setSettings({ theme: next }).catch(() => { /* ignore */ });
+    }, [theme, setAppSettings]);
 
     const goHome = useCallback(() => {
         setScreen('home');
@@ -199,8 +201,10 @@ export function App() {
         try {
             const result = await window.electronAPI.libraryRename(currentFilePath, trimmed);
             setCurrentFilePath(result.filePath);
-            // Update the title in the store so it reflects immediately
-            store.loadDocument({ ...store.toDocument(), title: trimmed });
+            // Just set the title. Round-tripping through loadDocument would wipe
+            // the undo/redo stacks and clear the dirty flag on edits that have
+            // not been written to disk yet.
+            store.setTitle(trimmed);
         } catch (err) {
             console.error('Failed to rename:', err);
         }
@@ -281,6 +285,7 @@ export function App() {
             {showShortcuts && (
                 <ShortcutsModal onClose={() => setShowShortcuts(false)} />
             )}
+            <ScheduleModal />
             <SettingsModal
                 open={showSettings}
                 onClose={() => setShowSettings(false)}

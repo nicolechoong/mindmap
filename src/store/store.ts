@@ -120,6 +120,39 @@ function removeSubNode(
     return null;
 }
 
+/**
+ * Remove every trace of a set of node ids: the nodes themselves, their tree
+ * edges, any associative links touching them, their manual positions, and any
+ * selection pointing at them. Call this from every delete path — skipping the
+ * links/manualPositions half leaves dangling references in the saved document.
+ */
+function purgeNodeIds(
+    state: Pick<MindMapStore, 'nodes' | 'edges' | 'links' | 'manualPositions' | 'selectedNodeIds' | 'selectedLinkId'>,
+    ids: string[],
+): void {
+    const idSet = new Set(ids);
+    for (const id of ids) {
+        delete state.nodes[id];
+        delete state.manualPositions[id];
+    }
+    for (const edgeId of Object.keys(state.edges)) {
+        const edge = state.edges[edgeId];
+        if (idSet.has(edge.sourceId) || idSet.has(edge.targetId)) {
+            delete state.edges[edgeId];
+        }
+    }
+    for (const linkId of Object.keys(state.links)) {
+        const link = state.links[linkId];
+        if (idSet.has(link.sourceId) || idSet.has(link.targetId)) {
+            delete state.links[linkId];
+        }
+    }
+    state.selectedNodeIds = state.selectedNodeIds.filter((id) => !idSet.has(id));
+    if (state.selectedLinkId && !state.links[state.selectedLinkId]) {
+        state.selectedLinkId = null;
+    }
+}
+
 /** Check if nodeId is a descendant of ancestorId. */
 function isDescendant(
     nodes: Record<string, MindMapNode>,
@@ -162,6 +195,36 @@ function collectSubtreeIds(
     return result;
 }
 
+/**
+ * The slice of state undo/redo captures. serializeHistory and restoreHistory
+ * must stay in sync — a field present in one but not the other silently fails
+ * to undo (this is how `links` and `manualPositions` went missing).
+ */
+type HistorySnapshot = Pick<
+    MindMapStore,
+    'nodes' | 'edges' | 'links' | 'rootIds' | 'manualPositions' | 'title'
+>;
+
+function serializeHistory(state: HistorySnapshot): string {
+    return JSON.stringify({
+        nodes: state.nodes,
+        edges: state.edges,
+        links: state.links,
+        rootIds: state.rootIds,
+        manualPositions: state.manualPositions,
+        title: state.title,
+    });
+}
+
+function restoreHistory(state: HistorySnapshot, snap: Partial<HistorySnapshot>): void {
+    state.nodes = snap.nodes ?? {};
+    state.edges = snap.edges ?? {};
+    state.links = snap.links ?? {};
+    state.rootIds = snap.rootIds ?? [];
+    state.manualPositions = snap.manualPositions ?? {};
+    state.title = snap.title ?? 'Untitled';
+}
+
 // ── Store types ───────────────────────────────────────────────────────────
 
 export interface MindMapStore {
@@ -176,6 +239,7 @@ export interface MindMapStore {
     selectedLinkId: string | null;
     viewport: ViewportState;
     title: string;
+    createdAt: string;
     isDirty: boolean;
 
     // Panels
@@ -187,6 +251,11 @@ export interface MindMapStore {
     // Calendar
     calendarOpen: boolean;
     calendarSplit: 'vertical' | 'horizontal';
+
+    // Schedule list
+    scheduleListOpen: boolean;
+    toggleScheduleList: () => void;
+    setScheduleListOpen: (open: boolean) => void;
 
     // Connector Style
     connectorStyle: ConnectorStyle;
@@ -295,11 +364,13 @@ function createInitialState() {
         selectedLinkId: null,
         viewport: { x: 0, y: 0, zoom: 1 },
         title: 'Untitled',
+        createdAt: new Date().toISOString(),
         isDirty: false,
         hiddenRootIds: [] as string[],
         rootNodesPanelOpen: false,
         calendarOpen: false,
         calendarSplit: 'vertical' as 'vertical' | 'horizontal',
+        scheduleListOpen: false,
         connectorStyle: 'orthogonal' as ConnectorStyle,
         connectorAnchor: 'adaptive' as ConnectorAnchor,
         lineStyle: 'orthogonal' as LineStyle,
@@ -449,30 +520,7 @@ export const useMindMapStore = create<MindMapStore>()(
                     }
                 }
 
-                // Remove all nodes, edges, and links
-                for (const id of subtreeIds) {
-                    delete state.nodes[id];
-                }
-                for (const edgeId of Object.keys(state.edges)) {
-                    const edge = state.edges[edgeId];
-                    if (subtreeIds.includes(edge.sourceId) || subtreeIds.includes(edge.targetId)) {
-                        delete state.edges[edgeId];
-                    }
-                }
-                for (const linkId of Object.keys(state.links)) {
-                    const link = state.links[linkId];
-                    if (subtreeIds.includes(link.sourceId) || subtreeIds.includes(link.targetId)) {
-                        delete state.links[linkId];
-                    }
-                }
-
-                // Clean selection
-                state.selectedNodeIds = state.selectedNodeIds.filter(
-                    (id) => !subtreeIds.includes(id),
-                );
-                if (state.selectedLinkId && !state.links[state.selectedLinkId]) {
-                    state.selectedLinkId = null;
-                }
+                purgeNodeIds(state, subtreeIds);
                 state.isDirty = true;
             });
         },
@@ -608,6 +656,17 @@ export const useMindMapStore = create<MindMapStore>()(
                     }
                 }
 
+                // If this node was spawned from a SubNode, cut that link before
+                // moving. Otherwise the old owner's SubNode keeps pointing here,
+                // and deleting that owner would drag this subtree down with it.
+                if (node.parentSubNodeId && node.parentId) {
+                    const oldOwner = state.nodes[node.parentId];
+                    if (oldOwner) {
+                        const oldSub = findSubNode(oldOwner.subNodes, node.parentSubNodeId);
+                        if (oldSub) oldSub.childNodeId = null;
+                    }
+                }
+
                 // Add to new parent
                 node.parentId = newParentId;
                 node.parentSubNodeId = null;
@@ -641,6 +700,9 @@ export const useMindMapStore = create<MindMapStore>()(
             set((state) => {
                 for (const node of Object.values(state.nodes)) {
                     node.collapsed = false;
+                    // Mirror collapseAllNodes, which sets this — without it
+                    // "Expand All" cannot undo "Collapse All".
+                    node.subNodesCollapsed = false;
 
                     const expandSubNodes = (sns: SubNode[]) => {
                         for (const sn of sns) {
@@ -793,19 +855,14 @@ export const useMindMapStore = create<MindMapStore>()(
                 const subNode = findSubNode(node.subNodes, subNodeId);
                 if (subNode && subNode.childNodeId) {
                     // Delete the spawned MindMapNode subtree
-                    const subtreeIds = collectSubtreeIds(state.nodes, subNode.childNodeId);
-                    for (const id of subtreeIds) {
-                        delete state.nodes[id];
-                    }
-                    for (const edgeId of Object.keys(state.edges)) {
-                        const edge = state.edges[edgeId];
-                        if (subtreeIds.includes(edge.sourceId) || subtreeIds.includes(edge.targetId)) {
-                            delete state.edges[edgeId];
+                    const spawned = state.nodes[subNode.childNodeId];
+                    if (spawned?.parentId) {
+                        const owner = state.nodes[spawned.parentId];
+                        if (owner) {
+                            owner.children = owner.children.filter((id) => id !== spawned.id);
                         }
                     }
-                    state.selectedNodeIds = state.selectedNodeIds.filter(
-                        (id) => !subtreeIds.includes(id),
-                    );
+                    purgeNodeIds(state, collectSubtreeIds(state.nodes, subNode.childNodeId));
                 }
 
                 // Then remove the subNode itself
@@ -937,19 +994,7 @@ export const useMindMapStore = create<MindMapStore>()(
                 // Remove from parent's children
                 ownerNode.children = ownerNode.children.filter((id) => id !== spawnedNodeId);
 
-                // Remove nodes and edges
-                for (const id of subtreeIds) {
-                    delete state.nodes[id];
-                }
-                for (const edgeId of Object.keys(state.edges)) {
-                    const edge = state.edges[edgeId];
-                    if (subtreeIds.includes(edge.sourceId) || subtreeIds.includes(edge.targetId)) {
-                        delete state.edges[edgeId];
-                    }
-                }
-                state.selectedNodeIds = state.selectedNodeIds.filter(
-                    (id) => !subtreeIds.includes(id),
-                );
+                purgeNodeIds(state, subtreeIds);
                 state.isDirty = true;
             });
         },
@@ -992,7 +1037,10 @@ export const useMindMapStore = create<MindMapStore>()(
         // ── Links ─────────────────────────────────────────────────────────────
 
         addLink: (sourceId, targetId) => {
-            const id = nanoid();
+            // Empty string when nothing was created — returning an id for a link
+            // that was rejected as a duplicate/self-link lets callers select and
+            // act on a link that does not exist.
+            let createdId = '';
             set((state) => {
                 // Don't create duplicate links or self-links
                 if (sourceId === targetId) return;
@@ -1001,10 +1049,12 @@ export const useMindMapStore = create<MindMapStore>()(
                         (l.sourceId === targetId && l.targetId === sourceId),
                 );
                 if (exists) return;
+                const id = nanoid();
+                createdId = id;
                 state.links[id] = { id, sourceId, targetId };
                 state.isDirty = true;
             });
-            return id;
+            return createdId;
         },
 
         deleteLink: (linkId) => {
@@ -1205,6 +1255,18 @@ export const useMindMapStore = create<MindMapStore>()(
             });
         },
 
+        toggleScheduleList: () => {
+            set((state) => {
+                state.scheduleListOpen = !state.scheduleListOpen;
+            });
+        },
+
+        setScheduleListOpen: (open) => {
+            set((state) => {
+                state.scheduleListOpen = open;
+            });
+        },
+
         setCalendarSplit: (split) => {
             set((state) => {
                 state.calendarSplit = split;
@@ -1265,6 +1327,19 @@ export const useMindMapStore = create<MindMapStore>()(
             }
             set({
                 ...doc,
+                // Documents written by older versions may omit these entirely.
+                // Spreading `undefined` in leaves the store with no collection to
+                // write to, which crashes the first drag / link / fit-to-view.
+                nodes: doc.nodes ?? {},
+                edges: doc.edges ?? {},
+                links: doc.links ?? {},
+                rootIds: doc.rootIds ?? [],
+                manualPositions: doc.manualPositions ?? {},
+                viewport: doc.viewport ?? { x: 0, y: 0, zoom: 1 },
+                title: doc.title ?? 'Untitled',
+                createdAt: doc.createdAt ?? new Date().toISOString(),
+                // Root visibility is per-document UI state, not part of the file.
+                hiddenRootIds: [],
                 connectorAnchor: anchor,
                 lineStyle: lineSt,
                 selectedNodeIds: [],
@@ -1305,7 +1380,7 @@ export const useMindMapStore = create<MindMapStore>()(
                     defaultEdgeStyle: DEFAULT_EDGE_STYLE,
                 },
                 viewport: { ...state.viewport },
-                createdAt: new Date().toISOString(),
+                createdAt: state.createdAt,
                 updatedAt: new Date().toISOString(),
                 connectorStyle: state.connectorStyle,
                 connectorAnchor: state.connectorAnchor,
@@ -1314,9 +1389,13 @@ export const useMindMapStore = create<MindMapStore>()(
         },
 
         newDocument: () => {
+            // appSettings is app-level (library folder, theme, autosave), not
+            // document state — resetting it here silently reverted the user's
+            // preferences every time they started a new map.
+            const { appSettings } = get();
             set(() => ({
                 ...createInitialState(),
-                // preserve calendar state and theme if needed, but not required
+                appSettings,
                 isDirty: false,
             }));
         },
@@ -1325,15 +1404,7 @@ export const useMindMapStore = create<MindMapStore>()(
 
         pushUndo: () => {
             set((state) => {
-                const snapshot = JSON.stringify({
-                    nodes: state.nodes,
-                    edges: state.edges,
-                    links: state.links,
-                    rootIds: state.rootIds,
-                    manualPositions: state.manualPositions,
-                    title: state.title,
-                });
-                state.undoStack.push(snapshot);
+                state.undoStack.push(serializeHistory(state));
                 if (state.undoStack.length > 100) state.undoStack.shift();
                 state.redoStack = [];
                 state.isDirty = true;
@@ -1343,48 +1414,26 @@ export const useMindMapStore = create<MindMapStore>()(
         undo: () => {
             set((state) => {
                 if (state.undoStack.length === 0) return;
-
-                // Save current for redo
-                const currentSnapshot = JSON.stringify({
-                    nodes: state.nodes,
-                    edges: state.edges,
-                    rootIds: state.rootIds,
-                    title: state.title,
-                });
-                state.redoStack.push(currentSnapshot);
-
-                // Restore previous
-                const prev = JSON.parse(state.undoStack.pop()!);
-                state.nodes = prev.nodes;
-                state.edges = prev.edges;
-                state.rootIds = prev.rootIds;
-                state.manualPositions = prev.manualPositions || {};
-                state.title = prev.title;
+                state.redoStack.push(serializeHistory(state));
+                restoreHistory(state, JSON.parse(state.undoStack.pop()!));
                 state.selectedNodeIds = [];
+                state.selectedSubNodeId = null;
+                state.selectedSubNodeParentId = null;
+                state.selectedLinkId = null;
+                state.isDirty = true;
             });
         },
 
         redo: () => {
             set((state) => {
                 if (state.redoStack.length === 0) return;
-
-                // Save current for undo
-                const currentSnapshot = JSON.stringify({
-                    nodes: state.nodes,
-                    edges: state.edges,
-                    rootIds: state.rootIds,
-                    title: state.title,
-                });
-                state.undoStack.push(currentSnapshot);
-
-                // Restore next
-                const next = JSON.parse(state.redoStack.pop()!);
-                state.nodes = next.nodes;
-                state.edges = next.edges;
-                state.rootIds = next.rootIds;
-                state.manualPositions = next.manualPositions || {};
-                state.title = next.title;
+                state.undoStack.push(serializeHistory(state));
+                restoreHistory(state, JSON.parse(state.redoStack.pop()!));
                 state.selectedNodeIds = [];
+                state.selectedSubNodeId = null;
+                state.selectedSubNodeParentId = null;
+                state.selectedLinkId = null;
+                state.isDirty = true;
             });
         },
 

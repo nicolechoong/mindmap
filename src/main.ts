@@ -47,7 +47,9 @@ function setConfig(patch: Partial<AppConfig>) {
     const config = getConfig();
     Object.assign(config, patch);
     fs.writeFileSync(p, JSON.stringify(config, null, 2), 'utf-8');
-  } catch { /* ignore */ }
+  } catch (err) {
+    console.error('Failed to write config:', err);
+  }
 }
 
 function getSettings(): AppSettings {
@@ -118,6 +120,14 @@ const createWindow = () => {
     mainWindow.webContents.openDevTools();
   }
 
+  // The renderer's <title> is pushed to the window on load and on every
+  // reload, which would overwrite whatever updateTitle() just set. Own the
+  // title here instead.
+  mainWindow.on('page-title-updated', (e) => {
+    e.preventDefault();
+    updateTitle();
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -151,7 +161,13 @@ const createWindow = () => {
 
 function updateTitle() {
   if (!mainWindow) return;
-  const name = currentFilePath ? path.basename(currentFilePath) : 'Untitled';
+  if (!currentFilePath) {
+    // Library screen — no document is open, so there is nothing to name and
+    // nothing that can be unsaved.
+    mainWindow.setTitle('MindMap');
+    return;
+  }
+  const name = path.basename(currentFilePath);
   const dirty = isDirty ? ' •' : '';
   mainWindow.setTitle(`${name}${dirty} — MindMap`);
 }
@@ -348,6 +364,8 @@ ipcMain.handle('file:save', async (_event, data: string) => {
     });
     if (result.canceled || !result.filePath) return null;
     currentFilePath = result.filePath;
+    // Same as file:saveAs — without this the app forgets the file on next launch.
+    setConfigLastOpened(currentFilePath);
   }
   fs.writeFileSync(currentFilePath, data, 'utf-8');
   isDirty = false;
@@ -467,8 +485,12 @@ ipcMain.handle('library:list', async () => {
     result.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     return result;
   } catch (err) {
+    // Do NOT swallow this. A permission error here (e.g. macOS denying access
+    // to ~/Documents) is indistinguishable from an empty library if we return
+    // [], and the home screen just says "No mind maps yet". Reject so the
+    // renderer shows its error state instead.
     console.error('Failed to list library:', err);
-    return [];
+    throw err;
   }
 });
 
@@ -581,10 +603,18 @@ ipcMain.handle('dialog:confirmClose', async () => {
 
 ipcMain.handle('app:getLastOpened', () => {
   const config = getConfig();
-  if (config.lastOpened && fs.existsSync(config.lastOpened)) {
+  if (!config.lastOpened) return null;
+  try {
+    fs.statSync(config.lastOpened);
+    return config.lastOpened;
+  } catch (err) {
+    // Only a genuinely missing file means "forget it". Anything else (most
+    // likely EPERM) leaves the path in place so the open attempt reports a real
+    // error rather than silently dropping the user on the library screen.
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    console.warn('Could not stat last opened file:', config.lastOpened, err);
     return config.lastOpened;
   }
-  return null;
 });
 
 ipcMain.handle('app:clearLastOpened', () => {

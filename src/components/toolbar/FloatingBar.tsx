@@ -3,7 +3,7 @@ import {
     IconUndo, IconRedo, IconPlus, IconSibling, IconX, 
     IconMinus, IconFit, IconTidy, IconCurve, 
     IconCornerDownRight, IconStraight, IconAnchorAdjust,
-    IconMenu, IconCalendar 
+    IconMenu, IconCalendar, IconSchedule 
 } from '../common/SimpleIcon';
 
 interface FloatingBarProps {
@@ -40,6 +40,8 @@ export function FloatingBar({ zoom, onToggleTheme, theme }: FloatingBarProps) {
     const tidyUp = useMindMapStore((s) => s.tidyUp);
     const rootNodesPanelOpen = useMindMapStore((s) => s.rootNodesPanelOpen);
     const toggleRootNodesPanel = useMindMapStore((s) => s.toggleRootNodesPanel);
+    const scheduleListOpen = useMindMapStore((s) => s.scheduleListOpen);
+    const toggleScheduleList = useMindMapStore((s) => s.toggleScheduleList);
 
     const firstSelected = selectedNodeIds.length > 0 ? selectedNodeIds[0] : null;
     const isRoot = firstSelected ? rootIds.includes(firstSelected) : false;
@@ -225,6 +227,13 @@ export function FloatingBar({ zoom, onToggleTheme, theme }: FloatingBarProps) {
                     onClick={toggleCalendar}
                 >
                     <IconCalendar size={16} />
+                </button>
+                <button
+                    className={`fab-btn ${scheduleListOpen ? 'fab-btn-active' : ''}`}
+                    title="Scheduled Items — expired first"
+                    onClick={toggleScheduleList}
+                >
+                    <IconSchedule size={16} />
                 </button>
             </div>
         </div>

@@ -132,6 +132,16 @@ export const IconCalendar = (props: SimpleIconProps) => (
     </SimpleIcon>
 );
 
+export const IconSchedule = (props: SimpleIconProps) => (
+    <SimpleIcon {...props}>
+        <path d="M3 5h13" />
+        <path d="M3 10h7" />
+        <path d="M3 15h5" />
+        <circle cx="17" cy="16" r="5" />
+        <path d="M17 13.5V16l1.7 1" />
+    </SimpleIcon>
+);
+
 export const IconMenu = (props: SimpleIconProps) => (
     <SimpleIcon {...props}>
         <line x1="4" y1="12" x2="20" y2="12" />

@@ -8,6 +8,7 @@ import {
     IconX
 } from '../common/SimpleIcon';
 import type { SubNode } from '../../types';
+import { ContextMenuSurface } from './ContextMenuSurface';
 
 const ROOT_PALETTE = [
     '#f3f4f6', // Light Gray (default)
@@ -338,7 +339,7 @@ export function ContextMenu({ x, y, nodeId, subNodeId, onClose, onSetTime }: Con
     return (
         <>
             <div className="ctx-backdrop" onClick={onClose} />
-            <div className="ctx-menu" style={{ left: x, top: y }}>
+            <ContextMenuSurface x={x} y={y}>
                     {/* Color palette for all nodes */}
                 {!subNodeId && (
                     <div className="ctx-palette">
@@ -381,7 +382,7 @@ export function ContextMenu({ x, y, nodeId, subNodeId, onClose, onSetTime }: Con
                         <span className="ctx-item-label">{item.label}</span>
                     </button>
                 ))}
-            </div>
+            </ContextMenuSurface>
         </>
     );
 }

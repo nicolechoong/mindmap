@@ -4,8 +4,9 @@ import type Konva from 'konva';
 import { useMindMapStore } from '../../store/store';
 import { computeLayout, type NodeLayoutInfo } from '../../layout/layout';
 import { ContextMenu } from '../context/ContextMenu';
+import { ContextMenuSurface } from '../context/ContextMenuSurface';
 import { DateTimePicker } from '../picker/DateTimePicker';
-import type { MindMapNode, SubNode } from '../../types';
+import type { MindMapNode, SubNode, LineStyle } from '../../types';
 
 // ── Design constants ──────────────────────────────────────────────────────
 
@@ -19,6 +20,121 @@ const TITLE_PAD_Y = 12;  // vertical padding inside title
 const ROW_PAD_Y = 8;     // vertical padding inside subnode row
 const LINE_HEIGHT_FACTOR = 1.35;
 const TIME_BADGE_HEIGHT = 18; // height of the time pill badge row
+const LEVEL_SPACING = NODE_WIDTH + 80;        // centre-to-centre, per layout level
+const LEVEL_GAP = LEVEL_SPACING - NODE_WIDTH; // clear space between a parent and child edge
+const ELBOW_RADIUS = 14;                      // corner radius on right-angle connectors
+
+// ── Connector geometry ────────────────────────────────────────────────────
+
+/**
+ * Control points for a cubic connector, in Konva's flat [x,y,...] form.
+ *
+ * Both handles sit on the line halfway between the two anchors — the
+ * d3.linkHorizontal construction — so they share a coordinate and can never
+ * overshoot past each other.
+ *
+ * Deriving the handle length from the euclidean distance instead (what this
+ * used to do) reversed the handles on *every* edge: that distance is measured
+ * between node centres, which is at least LEVEL_SPACING, while the handles are
+ * applied across the gap between node edges, which is only LEVEL_GAP. The
+ * handles landed on each other's endpoints and the curve had to double back.
+ */
+function bezierPoints(
+    sx: number, sy: number, tx: number, ty: number, horizontal: boolean,
+): number[] {
+    if (horizontal) {
+        const mx = (sx + tx) / 2;
+        return [sx, sy, mx, sy, mx, ty, tx, ty];
+    }
+    const my = (sy + ty) / 2;
+    return [sx, sy, sx, my, tx, my, tx, ty];
+}
+
+/**
+ * Right-angle route. The step is anchored to the *source* rather than to each
+ * pair's midpoint, so every child of one parent shares a single trunk. A
+ * per-pair midpoint agrees with itself only while the layout is untouched —
+ * drag one child and its trunk peels off on its own.
+ */
+function orthoPoints(
+    sx: number, sy: number, tx: number, ty: number, dirX: number, dirY: number,
+): number[] {
+    if (dirY !== 0) {
+        // Vertical exit: the trunk runs horizontally instead.
+        const raw = sy + dirY * (LEVEL_GAP / 2);
+        const my = dirY > 0 ? Math.min(raw, ty) : Math.max(raw, ty);
+        return [sx, sy, sx, my, tx, my, tx, ty];
+    }
+    const raw = sx + dirX * (LEVEL_GAP / 2);
+    const mx = dirX > 0 ? Math.min(raw, tx) : Math.max(raw, tx);
+    return [sx, sy, mx, sy, mx, ty, tx, ty];
+}
+
+const n1 = (v: number) => Math.round(v * 10) / 10;
+
+/**
+ * SVG path for an orthogonal route with rounded elbows.
+ *
+ * Konva's Line has no cornerRadius — the prop this code used to pass was
+ * accepted by the type system and silently dropped at render, which is why the
+ * corners came out square. The rounding has to be built into the geometry.
+ *
+ * Each interior corner becomes a quadratic arc pulled back along both incoming
+ * segments. The radius is clamped to half the shorter segment, so a cramped
+ * route degrades to a sharp corner rather than overshooting into a loop.
+ */
+function elbowPath(pts: number[], radius = ELBOW_RADIUS): string {
+    const n = pts.length / 2;
+    if (n < 2) return '';
+    let d = `M${n1(pts[0])},${n1(pts[1])}`;
+
+    for (let i = 1; i < n - 1; i++) {
+        const px = pts[(i - 1) * 2], py = pts[(i - 1) * 2 + 1];
+        const cx = pts[i * 2],       cy = pts[i * 2 + 1];
+        const nx = pts[(i + 1) * 2], ny = pts[(i + 1) * 2 + 1];
+
+        const inLen = Math.hypot(cx - px, cy - py);
+        const outLen = Math.hypot(nx - cx, ny - cy);
+        const r = Math.min(radius, inLen / 2, outLen / 2);
+
+        // Zero-length or hairline segment: no room to round, keep the corner.
+        if (!(r > 0.5) || inLen === 0 || outLen === 0) {
+            d += `L${n1(cx)},${n1(cy)}`;
+            continue;
+        }
+
+        const t1x = cx - ((cx - px) / inLen) * r;
+        const t1y = cy - ((cy - py) / inLen) * r;
+        const t2x = cx + ((nx - cx) / outLen) * r;
+        const t2y = cy + ((ny - cy) / outLen) * r;
+
+        d += `L${n1(t1x)},${n1(t1y)}Q${n1(cx)},${n1(cy)} ${n1(t2x)},${n1(t2y)}`;
+    }
+
+    return d + `L${n1(pts[(n - 1) * 2])},${n1(pts[(n - 1) * 2 + 1])}`;
+}
+
+/** Cubic from a flat [x0,y0,c1x,c1y,c2x,c2y,x1,y1] array. */
+function cubicPath(p: number[]): string {
+    return `M${n1(p[0])},${n1(p[1])}C${n1(p[2])},${n1(p[3])} ` +
+           `${n1(p[4])},${n1(p[5])} ${n1(p[6])},${n1(p[7])}`;
+}
+
+/** Straight segment between two anchors. */
+function straightPath(sx: number, sy: number, tx: number, ty: number): string {
+    return `M${n1(sx)},${n1(sy)}L${n1(tx)},${n1(ty)}`;
+}
+
+/** Build the connector path for the active line style. */
+function connectorPath(
+    lineStyle: LineStyle,
+    sx: number, sy: number, tx: number, ty: number,
+    dirX: number, dirY: number,
+): string {
+    if (lineStyle === 'bezier') return cubicPath(bezierPoints(sx, sy, tx, ty, dirY === 0));
+    if (lineStyle === 'straight') return straightPath(sx, sy, tx, ty);
+    return elbowPath(orthoPoints(sx, sy, tx, ty, dirX, dirY));
+}
 
 // Theme-aware color palettes
 function getColors(theme: 'light' | 'dark') {
@@ -533,7 +649,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             nodeWidth: NODE_WIDTH,
             nodeBaseHeight: MIN_TITLE_HEIGHT,
             subNodeRowHeight: MIN_ROW_HEIGHT,
-            horizontalSpacing: NODE_WIDTH + 80,
+            horizontalSpacing: LEVEL_SPACING,
             verticalSpacing: 24,
         }, nodeHeights, manualPositions);
     }, [nodes, visibleRootIds, nodeHeights, manualPositions]);
@@ -665,11 +781,12 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
 
     const handleSubNodeEditCommit = useCallback(
         (nodeId: string, subNodeId: string, text: string) => {
+            pushUndo();
             updateSubNodeText(nodeId, subNodeId, text);
             setEditingSubNodeId(null);
             setEditingNodeId(null);
         },
-        [updateSubNodeText],
+        [pushUndo, updateSubNodeText],
     );
 
     const getScreenPos = useCallback(
@@ -780,7 +897,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
 
     // Build edges using effective positions with adaptive anchor selection
     const edgeLines = useMemo(() => {
-        const lines: { key: string; points: number[]; color: string; width: number; targetId: string; entrySide: 'left' | 'right' | 'top' | 'bottom' }[] = [];
+        const lines: { key: string; path: string; color: string; width: number; targetId: string; entrySide: 'left' | 'right' | 'top' | 'bottom' }[] = [];
 
         for (const edge of Object.values(edges)) {
             const sourceInfo = layout.get(edge.sourceId);
@@ -815,12 +932,16 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
 
             // Target center
             const tCenterX = tPos.x + tW / 2;
-            const tCenterY = tPos.y + tH / 2;
             // Source center X is always the horizontal middle
             const sCenterX = sPos.x + sW / 2;
 
             const dx = tCenterX - sCenterX;
-            const dy = tCenterY - sCenterY;
+            // Measure the vertical span against the anchor this edge actually
+            // enters — the target's TITLE centre — not its body centre. On a
+            // node with several checklist rows those are far enough apart to
+            // classify a plainly sideways edge as "mostly vertical" and route
+            // it out through the top of the parent.
+            const dy = (tPos.y + tTitleH / 2) - sCenterY;
 
             // Choose exit side for source
             // 'horizontal' style forces left/right exits regardless of dy
@@ -847,52 +968,35 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             }
 
             // Choose entry side for target
-            let tx: number, ty: number, tDirX: number, tDirY: number;
+            let tx: number, ty: number;
             let entrySide: 'left' | 'right' | 'top' | 'bottom';
             if (forceHorizontal || Math.abs(dx) >= Math.abs(dy)) {
                 if (dx >= 0) {
                     // Child is to the right → enter left
-                    tx = tPos.x; ty = tPos.y + tTitleH / 2; tDirX = -1; tDirY = 0;
+                    tx = tPos.x; ty = tPos.y + tTitleH / 2;
                     entrySide = 'left';
                 } else {
                     // Child is to the left → enter right
-                    tx = tPos.x + tW; ty = tPos.y + tTitleH / 2; tDirX = 1; tDirY = 0;
+                    tx = tPos.x + tW; ty = tPos.y + tTitleH / 2;
                     entrySide = 'right';
                 }
             } else {
                 if (dy >= 0) {
                     // Child is below → enter top
-                    tx = tPos.x + tW / 2; ty = tPos.y; tDirX = 0; tDirY = -1;
+                    tx = tPos.x + tW / 2; ty = tPos.y;
                     entrySide = 'top';
                 } else {
                     // Child is above → enter bottom
-                    tx = tPos.x + tW / 2; ty = tPos.y + tH; tDirX = 0; tDirY = 1;
+                    tx = tPos.x + tW / 2; ty = tPos.y + tH;
                     entrySide = 'bottom';
                 }
             }
 
-            let points: number[];
-            if (lineStyle === 'bezier') {
-                // Bezier mode
-                const dist = Math.sqrt(dx * dx + dy * dy);
-                const cp = Math.max(30, Math.min(80, dist * 0.3));
-                const cp1x = sx + sDirX * cp;
-                const cp1y = sy + sDirY * cp;
-                const cp2x = tx + tDirX * cp;
-                const cp2y = ty + tDirY * cp;
-                points = [sx, sy, cp1x, cp1y, cp2x, cp2y, tx, ty];
-            } else if (lineStyle === 'straight') {
-                // Straight line
-                points = [sx, sy, tx, ty];
-            } else {
-                // Orthogonal mode: step at horizontal midpoint
-                const midX = (sx + tx) / 2;
-                points = [sx, sy, midX, sy, midX, ty, tx, ty];
-            }
+            const path = connectorPath(lineStyle, sx, sy, tx, ty, sDirX, sDirY);
 
             lines.push({
                 key: edge.id,
-                points,
+                path,
                 color: isPromoted ? COLORS.edgePromoted : COLORS.edgeColor,
                 width: isPromoted ? 2 : 1.5,
                 targetId: edge.targetId,
@@ -901,11 +1005,11 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
         }
 
         return lines;
-    }, [edges, layout, nodes, nodeDims, getEffectivePos, COLORS]);
+    }, [edges, layout, nodes, nodeDims, getEffectivePos, COLORS, connectorAnchor, lineStyle]);
 
     // ── Associative link lines ────────────────────────────────────────────
     const linkLines = useMemo(() => {
-        const result: { id: string; points: number[]; midX: number; midY: number }[] = [];
+        const result: { id: string; path: string; midX: number; midY: number }[] = [];
         for (const link of Object.values(links)) {
             const sInfo = layout.get(link.sourceId);
             const tInfo = layout.get(link.targetId);
@@ -935,45 +1039,34 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                 else { sx = sCenterX; sy = sPos.y; sDirX = 0; sDirY = -1; }
             }
 
-            let tx: number, ty: number, tDirX: number, tDirY: number;
+            let tx: number, ty: number;
             if (fh || Math.abs(dx) >= Math.abs(dy)) {
-                if (dx >= 0) { tx = tPos.x; ty = tCenterY; tDirX = -1; tDirY = 0; }
-                else { tx = tPos.x + tW; ty = tCenterY; tDirX = 1; tDirY = 0; }
+                if (dx >= 0) { tx = tPos.x; ty = tCenterY; }
+                else { tx = tPos.x + tW; ty = tCenterY; }
             } else {
-                if (dy >= 0) { tx = tCenterX; ty = tPos.y; tDirX = 0; tDirY = -1; }
-                else { tx = tCenterX; ty = tPos.y + tH; tDirX = 0; tDirY = 1; }
+                if (dy >= 0) { tx = tCenterX; ty = tPos.y; }
+                else { tx = tCenterX; ty = tPos.y + tH; }
             }
 
-            let points: number[];
-            let midX: number, midY: number;
+            const path = connectorPath(lineStyle, sx, sy, tx, ty, sDirX, sDirY);
 
-            if (lineStyle === 'bezier') {
-                const dist = Math.sqrt(dx * dx + dy * dy);
-                const cp = Math.max(30, Math.min(80, dist * 0.3));
-                const cp1x = sx + sDirX * cp, cp1y = sy + sDirY * cp;
-                const cp2x = tx + tDirX * cp, cp2y = ty + tDirY * cp;
-                points = [sx, sy, cp1x, cp1y, cp2x, cp2y, tx, ty];
-                midX = 0.125 * sx + 0.375 * cp1x + 0.375 * cp2x + 0.125 * tx;
-                midY = 0.125 * sy + 0.375 * cp1y + 0.375 * cp2y + 0.125 * ty;
-            } else if (lineStyle === 'straight') {
-                points = [sx, sy, tx, ty];
-                midX = (sx + tx) / 2; midY = (sy + ty) / 2;
-            } else {
-                // Orthogonal: step via horizontal midpoint
-                const mx = (sx + tx) / 2;
-                points = [sx, sy, mx, sy, mx, ty, tx, ty];
-                midX = mx; midY = (sy + ty) / 2;
-            }
+            // For bezier, both handles sit on the halfway line, so B(0.5)
+            // reduces to the plain midpoint of the two anchors. Orthogonal
+            // routes are measured at their trunk instead.
+            const midX = lineStyle === 'orthogonal'
+                ? orthoPoints(sx, sy, tx, ty, sDirX, sDirY)[2]
+                : (sx + tx) / 2;
+            const midY = (sy + ty) / 2;
 
             result.push({
                 id: link.id,
-                points,
+                path,
                 midX,
                 midY,
             });
         }
         return result;
-    }, [links, layout, nodeDims, getEffectivePos]);
+    }, [links, layout, nodeDims, getEffectivePos, connectorAnchor, lineStyle]);
 
     // ── File drag-and-drop handlers ────────────────────────────────────────
     const handleFileDragOver = useCallback(
@@ -1104,17 +1197,13 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                 <Layer>
                     {/* Edges */}
                     {edgeLines.map((line) => (
-                        <Line
+                        <Path
                             key={line.key}
-                            points={line.points}
+                            data={line.path}
                             stroke={line.color}
                             strokeWidth={line.width}
-                            {...(lineStyle === 'bezier'
-                                ? { bezier: true, lineCap: 'round' as const }
-                                : lineStyle === 'straight'
-                                ? { lineCap: 'round' as const }
-                                : { cornerRadius: 8, lineJoin: 'round' as const }
-                            )}
+                            lineCap="round"
+                            lineJoin="round"
                             opacity={0.7}
                         />
                     ))}
@@ -1126,16 +1215,12 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                         return (
                             <Group key={`link-${ll.id}`}>
                                 {/* Invisible thick hit area */}
-                                <Line
-                                    points={ll.points}
+                                <Path
+                                    data={ll.path}
                                     stroke="transparent"
                                     strokeWidth={12}
-                                    {...(lineStyle === 'bezier'
-                                        ? { bezier: true, lineCap: 'round' as const }
-                                        : lineStyle === 'straight'
-                                        ? { lineCap: 'round' as const }
-                                        : { cornerRadius: 8, lineJoin: 'round' as const }
-                                    )}
+                                    lineCap="round"
+                                    lineJoin="round"
                                     onClick={(e) => {
                                         e.cancelBubble = true;
                                         selectLink(ll.id);
@@ -1162,17 +1247,13 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                     }}
                                 />
                                 {/* Visible dotted line */}
-                                <Line
-                                    points={ll.points}
+                                <Path
+                                    data={ll.path}
                                     stroke={isSelected ? COLORS.linkColorSelected : COLORS.linkColor}
                                     strokeWidth={isSelected ? 2 : 1.5}
                                     dash={[6, 4]}
-                                    {...(lineStyle === 'bezier'
-                                        ? { bezier: true, lineCap: 'round' as const }
-                                        : lineStyle === 'straight'
-                                        ? { lineCap: 'round' as const }
-                                        : { cornerRadius: 8, lineJoin: 'round' as const }
-                                    )}
+                                    lineCap="round"
+                                    lineJoin="round"
                                     opacity={isHovered ? 1 : 0.6}
                                     listening={false}
                                 />
@@ -1194,7 +1275,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                 stroke={COLORS.linkColorSelected}
                                 strokeWidth={1.5}
                                 dash={[6, 4]}
-                                cornerRadius={8}
+                                lineCap="round"
                                 opacity={0.5}
                                 listening={false}
                             />
@@ -1257,7 +1338,8 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                     // Shift+drag = start linking
                                     if (e.evt.shiftKey) {
                                         e.target.stopDrag();
-                                        pushUndo();
+                                        // No document change yet — the undo entry
+                                        // is pushed when the link is created.
                                         setLinkingSource(nodeId);
                                         return;
                                     }
@@ -1398,19 +1480,10 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                                 const origIdxInFiltered = filteredSiblings.indexOf(nodeId);
                                                 
                                                 if (targetIdxInFiltered !== origIdxInFiltered) {
-                                                    // Map the index in the filtered list back to the global sibling index
-                                                    // Actually, moveChildToIndex handles indices within the side list in my new store logic!
-                                                    // Wait, let's check moveChildToIndex in store.ts.
-                                                    // I updated reorderChildNode, but moveChildToIndex is a direct splice.
-                                                    // I should use moveChildToIndex with the global index?
-                                                    // No, if moveChildToIndex is side-naive, it will break my interleaved ordering.
-                                                    // Let's re-verify moveChildToIndex in store.ts.
-                                                    
-                                                    // I need to find the global index that corresponds to "targetIdxInFiltered"
-                                                    // in the original 'siblings' array.
-                                                    // If inserting at targetIdxInFiltered, we are basically saying 
-                                                    // "before the sibling that is currently at targetIdxInFiltered".
-                                                    
+                                                    // moveChildToIndex/moveRootToIndex splice against the full
+                                                    // sibling array, so translate the same-side index back to a
+                                                    // global one: insert before whichever sibling currently sits
+                                                    // at targetIdxInFiltered.
                                                     let globalTargetIdx: number;
                                                     if (targetIdxInFiltered < siblingMids.length) {
                                                         const targetSibId = siblingMids[targetIdxInFiltered].id;
@@ -1441,6 +1514,16 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                                 }
                                             }
                                         }
+
+                                        // Plain move (no reparent, no reorder):
+                                        // pin the node where it was dropped.
+                                        // Without this the drag is discarded and
+                                        // the node snaps back to auto-layout.
+                                        setNodePosition(
+                                            nodeId,
+                                            e.target.x() - offsetX,
+                                            e.target.y() - offsetY,
+                                        );
                                     }
                                     setDropTargetNodeId(null);
                                 }}
@@ -2091,7 +2174,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             {linkCtxMenu && (
                 <>
                     <div className="ctx-backdrop" onClick={() => setLinkCtxMenu(null)} />
-                    <div className="ctx-menu" style={{ left: linkCtxMenu.x, top: linkCtxMenu.y }}>
+                    <ContextMenuSurface x={linkCtxMenu.x} y={linkCtxMenu.y}>
                         <button
                             className="ctx-item"
                             onClick={() => {
@@ -2122,7 +2205,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                         >
                             ✕ Delete Link
                         </button>
-                    </div>
+                    </ContextMenuSurface>
                 </>
             )}
 

@@ -61,6 +61,7 @@ interface LayoutNode {
     x: number;
     y: number;
     subtreeHeight: number;
+    side?: 'left' | 'right';
 }
 
 function buildLayoutTree(
@@ -103,25 +104,57 @@ function buildLayoutTree(
         x: 0,
         y: 0,
         subtreeHeight: 0,
+        side: node.side,
     };
 }
 
-function computeSubtreeHeight(node: LayoutNode, config: LayoutConfig): number {
+function computeSubtreeHeight(
+    node: LayoutNode, 
+    config: LayoutConfig,
+    depth = 0,
+    manualPositions?: Record<string, { x: number; y: number }>,
+    rootX = 0
+): number {
     if (node.children.length === 0) {
         node.subtreeHeight = node.height;
         return node.subtreeHeight;
     }
 
-    let totalChildrenHeight = 0;
-    for (let i = 0; i < node.children.length; i++) {
-        totalChildrenHeight += computeSubtreeHeight(node.children[i], config);
-        if (i < node.children.length - 1) {
-            totalChildrenHeight += config.verticalSpacing;
+    if (depth === 0 && manualPositions) {
+        let leftHeight = 0;
+        let rightHeight = 0;
+        let leftCount = 0;
+        let rightCount = 0;
+        
+        for (let i = 0; i < node.children.length; i++) {
+            const child = node.children[i];
+            const side = child.side || (manualPositions[child.id] && manualPositions[child.id].x < rootX ? 'left' : 'right');
+            const h = computeSubtreeHeight(child, config, depth + 1, manualPositions, rootX);
+            if (side === 'left') {
+                leftHeight += h;
+                leftCount++;
+            } else {
+                rightHeight += h;
+                rightCount++;
+            }
         }
-    }
+        if (leftCount > 1) leftHeight += (leftCount - 1) * config.verticalSpacing;
+        if (rightCount > 1) rightHeight += (rightCount - 1) * config.verticalSpacing;
+        
+        node.subtreeHeight = Math.max(node.height, leftHeight, rightHeight);
+        return node.subtreeHeight;
+    } else {
+        let totalChildrenHeight = 0;
+        for (let i = 0; i < node.children.length; i++) {
+            totalChildrenHeight += computeSubtreeHeight(node.children[i], config, depth + 1, manualPositions, rootX);
+            if (i < node.children.length - 1) {
+                totalChildrenHeight += config.verticalSpacing;
+            }
+        }
 
-    node.subtreeHeight = Math.max(node.height, totalChildrenHeight);
-    return node.subtreeHeight;
+        node.subtreeHeight = Math.max(node.height, totalChildrenHeight);
+        return node.subtreeHeight;
+    }
 }
 
 function assignPositions(
@@ -129,17 +162,84 @@ function assignPositions(
     x: number,
     yStart: number,
     config: LayoutConfig,
+    manualPositions: Record<string, { x: number; y: number }>,
+    rootX: number,
+    depth = 0,
+    parentDirection = 1
 ): void {
-    node.x = x;
-    node.y = yStart + node.subtreeHeight / 2 - node.height / 2;
+    const manualPos = manualPositions[node.id];
+
+    if (depth === 0) {
+        // Root node: Fully respect manual position if it exists
+        node.x = manualPos ? manualPos.x : x;
+        node.y = manualPos ? manualPos.y : yStart + node.subtreeHeight / 2 - node.height / 2;
+        
+        // Partition children into left and right
+        const leftChildren: LayoutNode[] = [];
+        const rightChildren: LayoutNode[] = [];
+        for (const child of node.children) {
+            const side = child.side || (manualPositions[child.id] && manualPositions[child.id].x < rootX ? 'left' : 'right');
+            if (side === 'left') {
+                leftChildren.push(child);
+            } else {
+                rightChildren.push(child);
+            }
+        }
+        
+        // Helper to layout a list of children
+        const layoutHemisphere = (children: LayoutNode[], direction: number) => {
+            if (children.length === 0) return;
+            const totalHeight = children.reduce((sum, c) => sum + c.subtreeHeight, 0) + (children.length - 1) * config.verticalSpacing;
+            const nodeCenterY = node.y + node.height / 2;
+            let currentY = nodeCenterY - totalHeight / 2;
+            const childX = node.x + direction * config.horizontalSpacing;
+            
+            for (const child of children) {
+                assignPositions(child, childX, currentY, config, manualPositions, rootX, depth + 1, direction);
+                currentY += child.subtreeHeight + config.verticalSpacing;
+            }
+        };
+
+        layoutHemisphere(leftChildren, -1);
+        layoutHemisphere(rightChildren, 1);
+        return; // Root node handles children manually here
+    } else {
+        // Child nodes: Enforce neat auto-layout
+        // Only 1st level children can determine their branch hemisphere (left/right) from manual pos
+        let direction = parentDirection;
+        if (depth === 1) {
+            const side = node.side || (manualPos && manualPos.x < rootX ? 'left' : 'right');
+            direction = side === 'left' ? -1 : 1;
+        }
+
+        // Snap X to the exact grid position based on depth and direction
+        node.x = depth === 1 ? rootX + direction * config.horizontalSpacing : x;
+        
+        // Always geometrically center Y within the available subtree slot
+        node.y = yStart + node.subtreeHeight / 2 - node.height / 2;
+        
+        // Store direction for next level
+        parentDirection = direction;
+    }
 
     if (node.children.length === 0) return;
 
-    const childX = x + config.horizontalSpacing;
-    let currentY = yStart + (node.subtreeHeight - sumChildrenHeight(node, config)) / 2;
+    // We calculate children from our perfectly rigid snap
+    const childX = node.x + parentDirection * config.horizontalSpacing;
+    const nodeCenterY = node.y + node.height / 2;
+    let currentY = nodeCenterY - sumChildrenHeight(node, config) / 2;
 
     for (let i = 0; i < node.children.length; i++) {
-        assignPositions(node.children[i], childX, currentY, config);
+        assignPositions(
+            node.children[i], 
+            childX, 
+            currentY, 
+            config, 
+            manualPositions, 
+            rootX, 
+            depth + 1, 
+            parentDirection
+        );
         currentY += node.children[i].subtreeHeight + config.verticalSpacing;
     }
 }
@@ -168,6 +268,33 @@ function flattenLayout(
     }
 }
 
+interface Bounds {
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+}
+
+function treeBounds(node: LayoutNode, b: Bounds = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity }): Bounds {
+    b.minX = Math.min(b.minX, node.x);
+    b.maxX = Math.max(b.maxX, node.x + node.width);
+    b.minY = Math.min(b.minY, node.y);
+    b.maxY = Math.max(b.maxY, node.y + node.height);
+    for (const child of node.children) treeBounds(child, b);
+    return b;
+}
+
+function shiftTree(node: LayoutNode, dy: number): void {
+    node.y += dy;
+    for (const child of node.children) shiftTree(child, dy);
+}
+
+/** True if two tree boxes come within `gap` of each other on both axes. */
+function boundsCollide(a: Bounds, b: Bounds, gap: number): boolean {
+    return a.minX < b.maxX + gap && b.minX < a.maxX + gap
+        && a.minY < b.maxY + gap && b.minY < a.maxY + gap;
+}
+
 // ── Public API ────────────────────────────────────────────────────────────
 
 /** Spacing between separate root trees. */
@@ -175,14 +302,29 @@ const TREE_GAP = 60;
 
 /**
  * Compute layout positions for all visible nodes in the mind map.
- * Supports multiple root nodes — each tree is laid out independently
- * and stacked vertically with TREE_GAP spacing.
+ * Supports multiple root nodes — each tree is laid out independently,
+ * then kept clear of the trees before it in `rootIds` order.
+ *
+ * A root's manual position is where it *asks* to be, not a guarantee. A tree
+ * is centred on its root, so a tall branch reaches far above the root node
+ * itself — dragging a root to a spot that looked free used to let its
+ * branches grow into the tree above. Each tree is therefore pushed down,
+ * whole, until its bounding box clears every tree already placed. It is never
+ * pulled up, so the earlier tree is the one that stays put. An auto-placed
+ * root stacks under the previous tree's *actual* bottom, wherever a manual
+ * position put that tree.
+ *
+ * The returned root positions are authoritative: they equal the manual
+ * position whenever nothing collides, and the canvas must render roots from
+ * here rather than from `manualPositions`, or a shifted root would detach
+ * from its own branches.
  */
 export function computeLayout(
     nodes: Record<string, MindMapNode>,
     rootIds: string | string[],
     config: Partial<LayoutConfig> = {},
     nodeHeights?: Map<string, number>,
+    manualPositions?: Record<string, { x: number; y: number }>,
 ): Map<string, NodeLayoutInfo> {
     const mergedConfig = { ...DEFAULT_CONFIG, ...config };
     const result = new Map<string, NodeLayoutInfo>();
@@ -195,17 +337,38 @@ export function computeLayout(
     for (const rootId of ids) {
         const tree = buildLayoutTree(nodes, rootId, mergedConfig, nodeHeights);
         if (tree) {
-            computeSubtreeHeight(tree, mergedConfig);
             trees.push(tree);
         }
     }
 
-    // Stack trees vertically
-    let currentY = 0;
-    for (let i = 0; i < trees.length; i++) {
-        assignPositions(trees[i], 0, currentY, mergedConfig);
-        flattenLayout(trees[i], result);
-        currentY += trees[i].subtreeHeight + TREE_GAP;
+    const posRecord = manualPositions || {};
+    const placed: Bounds[] = [];
+    let prevBottom = -TREE_GAP; // first auto-placed tree starts at y = 0
+    for (const tree of trees) {
+        const rootX = posRecord[tree.id]?.x ?? 0;
+        computeSubtreeHeight(tree, mergedConfig, 0, posRecord, rootX);
+        assignPositions(tree, 0, prevBottom + TREE_GAP, mergedConfig, posRecord, rootX);
+
+        // Push down past any earlier tree it collides with. Each shift clears
+        // one tree for good (we only ever move down), so this terminates in
+        // at most placed.length shifts.
+        const bounds = treeBounds(tree);
+        let shifted = true;
+        while (shifted) {
+            shifted = false;
+            for (const other of placed) {
+                if (!boundsCollide(bounds, other, TREE_GAP)) continue;
+                const dy = other.maxY + TREE_GAP - bounds.minY;
+                shiftTree(tree, dy);
+                bounds.minY += dy;
+                bounds.maxY += dy;
+                shifted = true;
+            }
+        }
+
+        placed.push(bounds);
+        prevBottom = bounds.maxY;
+        flattenLayout(tree, result);
     }
 
     return result;

@@ -4,8 +4,9 @@ import type Konva from 'konva';
 import { useMindMapStore } from '../../store/store';
 import { computeLayout, type NodeLayoutInfo } from '../../layout/layout';
 import { ContextMenu } from '../context/ContextMenu';
+import { ContextMenuSurface } from '../context/ContextMenuSurface';
 import { DateTimePicker } from '../picker/DateTimePicker';
-import type { MindMapNode, SubNode } from '../../types';
+import type { MindMapNode, SubNode, LineStyle } from '../../types';
 
 // ── Design constants ──────────────────────────────────────────────────────
 
@@ -19,6 +20,121 @@ const TITLE_PAD_Y = 12;  // vertical padding inside title
 const ROW_PAD_Y = 8;     // vertical padding inside subnode row
 const LINE_HEIGHT_FACTOR = 1.35;
 const TIME_BADGE_HEIGHT = 18; // height of the time pill badge row
+const LEVEL_SPACING = NODE_WIDTH + 80;        // centre-to-centre, per layout level
+const LEVEL_GAP = LEVEL_SPACING - NODE_WIDTH; // clear space between a parent and child edge
+const ELBOW_RADIUS = 14;                      // corner radius on right-angle connectors
+
+// ── Connector geometry ────────────────────────────────────────────────────
+
+/**
+ * Control points for a cubic connector, in Konva's flat [x,y,...] form.
+ *
+ * Both handles sit on the line halfway between the two anchors — the
+ * d3.linkHorizontal construction — so they share a coordinate and can never
+ * overshoot past each other.
+ *
+ * Deriving the handle length from the euclidean distance instead (what this
+ * used to do) reversed the handles on *every* edge: that distance is measured
+ * between node centres, which is at least LEVEL_SPACING, while the handles are
+ * applied across the gap between node edges, which is only LEVEL_GAP. The
+ * handles landed on each other's endpoints and the curve had to double back.
+ */
+function bezierPoints(
+    sx: number, sy: number, tx: number, ty: number, horizontal: boolean,
+): number[] {
+    if (horizontal) {
+        const mx = (sx + tx) / 2;
+        return [sx, sy, mx, sy, mx, ty, tx, ty];
+    }
+    const my = (sy + ty) / 2;
+    return [sx, sy, sx, my, tx, my, tx, ty];
+}
+
+/**
+ * Right-angle route. The step is anchored to the *source* rather than to each
+ * pair's midpoint, so every child of one parent shares a single trunk. A
+ * per-pair midpoint agrees with itself only while the layout is untouched —
+ * drag one child and its trunk peels off on its own.
+ */
+function orthoPoints(
+    sx: number, sy: number, tx: number, ty: number, dirX: number, dirY: number,
+): number[] {
+    if (dirY !== 0) {
+        // Vertical exit: the trunk runs horizontally instead.
+        const raw = sy + dirY * (LEVEL_GAP / 2);
+        const my = dirY > 0 ? Math.min(raw, ty) : Math.max(raw, ty);
+        return [sx, sy, sx, my, tx, my, tx, ty];
+    }
+    const raw = sx + dirX * (LEVEL_GAP / 2);
+    const mx = dirX > 0 ? Math.min(raw, tx) : Math.max(raw, tx);
+    return [sx, sy, mx, sy, mx, ty, tx, ty];
+}
+
+const n1 = (v: number) => Math.round(v * 10) / 10;
+
+/**
+ * SVG path for an orthogonal route with rounded elbows.
+ *
+ * Konva's Line has no cornerRadius — the prop this code used to pass was
+ * accepted by the type system and silently dropped at render, which is why the
+ * corners came out square. The rounding has to be built into the geometry.
+ *
+ * Each interior corner becomes a quadratic arc pulled back along both incoming
+ * segments. The radius is clamped to half the shorter segment, so a cramped
+ * route degrades to a sharp corner rather than overshooting into a loop.
+ */
+function elbowPath(pts: number[], radius = ELBOW_RADIUS): string {
+    const n = pts.length / 2;
+    if (n < 2) return '';
+    let d = `M${n1(pts[0])},${n1(pts[1])}`;
+
+    for (let i = 1; i < n - 1; i++) {
+        const px = pts[(i - 1) * 2], py = pts[(i - 1) * 2 + 1];
+        const cx = pts[i * 2],       cy = pts[i * 2 + 1];
+        const nx = pts[(i + 1) * 2], ny = pts[(i + 1) * 2 + 1];
+
+        const inLen = Math.hypot(cx - px, cy - py);
+        const outLen = Math.hypot(nx - cx, ny - cy);
+        const r = Math.min(radius, inLen / 2, outLen / 2);
+
+        // Zero-length or hairline segment: no room to round, keep the corner.
+        if (!(r > 0.5) || inLen === 0 || outLen === 0) {
+            d += `L${n1(cx)},${n1(cy)}`;
+            continue;
+        }
+
+        const t1x = cx - ((cx - px) / inLen) * r;
+        const t1y = cy - ((cy - py) / inLen) * r;
+        const t2x = cx + ((nx - cx) / outLen) * r;
+        const t2y = cy + ((ny - cy) / outLen) * r;
+
+        d += `L${n1(t1x)},${n1(t1y)}Q${n1(cx)},${n1(cy)} ${n1(t2x)},${n1(t2y)}`;
+    }
+
+    return d + `L${n1(pts[(n - 1) * 2])},${n1(pts[(n - 1) * 2 + 1])}`;
+}
+
+/** Cubic from a flat [x0,y0,c1x,c1y,c2x,c2y,x1,y1] array. */
+function cubicPath(p: number[]): string {
+    return `M${n1(p[0])},${n1(p[1])}C${n1(p[2])},${n1(p[3])} ` +
+           `${n1(p[4])},${n1(p[5])} ${n1(p[6])},${n1(p[7])}`;
+}
+
+/** Straight segment between two anchors. */
+function straightPath(sx: number, sy: number, tx: number, ty: number): string {
+    return `M${n1(sx)},${n1(sy)}L${n1(tx)},${n1(ty)}`;
+}
+
+/** Build the connector path for the active line style. */
+function connectorPath(
+    lineStyle: LineStyle,
+    sx: number, sy: number, tx: number, ty: number,
+    dirX: number, dirY: number,
+): string {
+    if (lineStyle === 'bezier') return cubicPath(bezierPoints(sx, sy, tx, ty, dirY === 0));
+    if (lineStyle === 'straight') return straightPath(sx, sy, tx, ty);
+    return elbowPath(orthoPoints(sx, sy, tx, ty, dirX, dirY));
+}
 
 // Theme-aware color palettes
 function getColors(theme: 'light' | 'dark') {
@@ -37,9 +153,11 @@ function getColors(theme: 'light' | 'dark') {
             selectedRing: '#7c75ff',
             edgeColor: '#555570',
             edgePromoted: '#7c75ff',
+            linkColor: '#ff9800',
+            linkColorSelected: '#ffb74d',
             connectorBg: '#3a3a50',
             canvasBg: '#0f0f14',
-            addBtnText: '#555570',
+            addBtnText: '#8c8c9a',
             rootText: '#ffffff',
             timeBadgePlanned: { bg: '#1e2a3a', text: '#7ab8e0' },   // muted blue
             timeBadgeDeadline: { bg: '#3a2a1e', text: '#e0a87a' },   // muted orange
@@ -60,6 +178,8 @@ function getColors(theme: 'light' | 'dark') {
         selectedRing: '#6c63ff',
         edgeColor: '#b0b0c0',
         edgePromoted: '#6c63ff',
+        linkColor: '#f57c00',
+        linkColorSelected: '#ff9800',
         connectorBg: '#d8d8e0',
         canvasBg: '#f4f4f8',
         addBtnText: '#999',
@@ -71,12 +191,23 @@ function getColors(theme: 'light' | 'dark') {
 }
 
 // Derive a darker shade for borders from a hex color
-function darkenHex(hex: string, amount: number = 0.15): string {
+function darkenHex(hex: string, amount = 0.15): string {
     const n = parseInt(hex.replace('#', ''), 16);
     const r = Math.max(0, Math.round(((n >> 16) & 0xff) * (1 - amount)));
     const g = Math.max(0, Math.round(((n >> 8) & 0xff) * (1 - amount)));
     const b = Math.max(0, Math.round((n & 0xff) * (1 - amount)));
     return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, '0')}`;
+}
+
+// Determine if we should use dark or light text for a given background hex
+function getContrastColor(hexColor: string): string {
+    const cleanHex = hexColor.replace('#', '');
+    const r = parseInt(cleanHex.slice(0, 2), 16);
+    const g = parseInt(cleanHex.slice(2, 4), 16);
+    const b = parseInt(cleanHex.slice(4, 6), 16);
+    // Relative luminance
+    const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    return luminance > 0.5 ? '#1a1a2e' : '#ffffff';
 }
 
 // ── Text Measurement ──────────────────────────────────────────────────────
@@ -87,47 +218,66 @@ function wrapTextWithNewlines(
     text: string,
     maxWidth: number,
     fontSize: number,
-    fontWeight: string = '',
+    fontWeight = '',
 ): string {
     _measureCtx.font = `${fontWeight} ${fontSize}px Inter, sans-serif`.trim();
     if (!text || !text.trim()) return text;
 
-    const words = text.split(/(\s+)/);
-    let result = '';
-    let currentLine = '';
+    const paragraphs = text.split('\n');
+    let finalResult = '';
 
-    for (const word of words) {
-        if (_measureCtx.measureText(word).width > maxWidth) {
-            // Word is too long, must break it by character
-            for (const char of word) {
-                const testLine = currentLine + char;
-                if (_measureCtx.measureText(testLine).width > maxWidth && currentLine !== '') {
-                    result += currentLine + '\n';
-                    currentLine = char;
+    for (let i = 0; i < paragraphs.length; i++) {
+        const paragraph = paragraphs[i];
+        if (!paragraph) {
+            if (i < paragraphs.length - 1) finalResult += '\n';
+            continue;
+        }
+
+        const words = paragraph.split(/(\s+)/);
+        let result = '';
+        let currentLine = '';
+
+        for (const word of words) {
+            if (!word) continue;
+            
+            if (_measureCtx.measureText(word).width > maxWidth) {
+                // Word is too long, must break it by character
+                for (const char of word) {
+                    const testLine = currentLine + char;
+                    if (_measureCtx.measureText(testLine).width > maxWidth && currentLine !== '') {
+                        result += currentLine + '\n';
+                        currentLine = char;
+                    } else {
+                        currentLine = testLine;
+                    }
+                }
+            } else {
+                const testLine = currentLine + word;
+                if (_measureCtx.measureText(testLine).width > maxWidth && currentLine.trim() !== '') {
+                    // Remove trailing spaces on lines that wrap
+                    result += currentLine.replace(/\s+$/, '') + '\n';
+                    currentLine = word.trimStart();
                 } else {
                     currentLine = testLine;
                 }
             }
-        } else {
-            const testLine = currentLine + word;
-            if (_measureCtx.measureText(testLine).width > maxWidth && currentLine.trim() !== '') {
-                // Remove trailing spaces on lines that wrap
-                result += currentLine.replace(/\s+$/, '') + '\n';
-                currentLine = word.trimStart();
-            } else {
-                currentLine = testLine;
-            }
+        }
+        result += currentLine;
+        
+        finalResult += result;
+        if (i < paragraphs.length - 1) {
+            finalResult += '\n';
         }
     }
-    result += currentLine;
-    return result;
+    
+    return finalResult;
 }
 
 function measureTextLines(
     text: string,
     maxWidth: number,
     fontSize: number,
-    fontWeight: string = '',
+    fontWeight = '',
 ): number {
     const wrappedStr = wrapTextWithNewlines(text, maxWidth, fontSize, fontWeight);
     if (!wrappedStr) return 1;
@@ -144,7 +294,7 @@ function getTitleHeight(text: string, isRoot: boolean, hasCollapseBtn: boolean):
     return Math.max(MIN_TITLE_HEIGHT, textH + TITLE_PAD_Y * 2);
 }
 
-function getRowHeight(text: string, depth: number, hasLink: boolean, hasTime: boolean = false): number {
+function getRowHeight(text: string, depth: number, hasLink: boolean, hasTime = false): number {
     const indent = depth * 14;
     const linkSpace = hasLink ? 16 : 0;
     const availWidth = NODE_WIDTH - ROW_PADDING_X * 2 - indent - 20 - linkSpace;
@@ -243,6 +393,15 @@ function computeNodeDims(
     isRoot: boolean,
 ): NodeDims {
     const titleHeight = getTitleHeight(node.text, isRoot, node.children.length > 0);
+    if (node.subNodesCollapsed && node.subNodes.length > 0) {
+        // When sub-items are collapsed, show a compact indicator row
+        const indicatorHeight = 20;
+        return {
+            titleHeight,
+            subNodeDims: [],
+            totalHeight: titleHeight + indicatorHeight,
+        };
+    }
     const flatSubs = flattenSubNodes(node.subNodes);
     const subNodeDims: SubNodeDim[] = [];
     let yOffset = 0;
@@ -256,6 +415,66 @@ function computeNodeDims(
         subNodeDims,
         totalHeight: titleHeight + yOffset,
     };
+}
+
+// ── Inline Editor Component ───────────────────────────────────────────────
+
+interface InlineEditorProps {
+    defaultValue: string;
+    onCommit: (val: string) => void;
+    onCancel: () => void;
+    className?: string;
+    style: React.CSSProperties;
+}
+
+function InlineEditor({ defaultValue, onCommit, onCancel, style }: InlineEditorProps) {
+    const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+    useEffect(() => {
+        const el = textareaRef.current;
+        if (el) {
+            el.focus();
+            el.select();
+            // Initial height sync
+            el.style.height = 'auto';
+            el.style.height = `${el.scrollHeight}px`;
+        }
+    }, []);
+
+    const handleInput = (e: React.FormEvent<HTMLTextAreaElement>) => {
+        const el = e.currentTarget;
+        el.style.height = 'auto';
+        el.style.height = `${el.scrollHeight}px`;
+    };
+
+    const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            onCommit(e.currentTarget.value);
+        } else if (e.key === 'Escape') {
+            onCancel();
+        }
+        e.stopPropagation();
+    };
+
+    return (
+        <textarea
+            ref={textareaRef}
+            defaultValue={defaultValue}
+            onInput={handleInput}
+            onKeyDown={handleKeyDown}
+            onBlur={(e) => onCommit(e.target.value)}
+            rows={1}
+            style={{
+                ...style,
+                outline: 'none',
+                resize: 'none',
+                overflow: 'hidden',
+                boxSizing: 'border-box',
+                zIndex: 1000,
+            }}
+        />
+    );
 }
 
 // ── Canvas Component ──────────────────────────────────────────────────────
@@ -290,10 +509,12 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
     const nodes = useMindMapStore((s) => s.nodes);
     const edges = useMindMapStore((s) => s.edges);
     const rootIds = useMindMapStore((s) => s.rootIds);
+    const hiddenRootIds = useMindMapStore((s) => s.hiddenRootIds);
     const selectedNodeIds = useMindMapStore((s) => s.selectedNodeIds);
     const setSelection = useMindMapStore((s) => s.setSelection);
     const clearSelection = useMindMapStore((s) => s.clearSelection);
     const toggleCollapse = useMindMapStore((s) => s.toggleCollapse);
+    const reparentNode = useMindMapStore((s) => s.reparentNode);
     const pushUndo = useMindMapStore((s) => s.pushUndo);
     const updateNodeText = useMindMapStore((s) => s.updateNodeText);
     const updateSubNodeText = useMindMapStore((s) => s.updateSubNodeText);
@@ -313,11 +534,18 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
     const manualPositions = useMindMapStore((s) => s.manualPositions);
     const setNodePosition = useMindMapStore((s) => s.setNodePosition);
     const links = useMindMapStore((s) => s.links);
+    const connectorStyle = useMindMapStore((s) => s.connectorStyle);
+    const connectorAnchor = useMindMapStore((s) => s.connectorAnchor);
+    const lineStyle = useMindMapStore((s) => s.lineStyle);
     const linkingSourceId = useMindMapStore((s) => s.linkingSourceId);
     const selectedLinkId = useMindMapStore((s) => s.selectedLinkId);
     const addLink = useMindMapStore((s) => s.addLink);
     const setLinkingSource = useMindMapStore((s) => s.setLinkingSource);
     const selectLink = useMindMapStore((s) => s.selectLink);
+    const deleteLink = useMindMapStore((s) => s.deleteLink);
+    const moveRootToIndex = useMindMapStore((s) => s.moveRootToIndex);
+    const moveChildToIndex = useMindMapStore((s) => s.moveChildToIndex);
+    const setNodeSide = useMindMapStore((s) => s.setNodeSide);
 
     const stageZoom = viewport.zoom;
     const stagePos = { x: viewport.x, y: viewport.y };
@@ -327,6 +555,19 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
     const [linkingMousePos, setLinkingMousePos] = useState<{ x: number; y: number } | null>(null);
     const linkModeRef = useRef(false);
     linkModeRef.current = !!linkingSourceId;
+
+    // Link right-click context menu
+    const [linkCtxMenu, setLinkCtxMenu] = useState<{
+        x: number;
+        y: number;
+        linkId: string;
+    } | null>(null);
+
+    // Navigation history for trace-back
+    const [navHistory, setNavHistory] = useState<Array<{
+        viewport: { x: number; y: number; zoom: number };
+        selectedNodeIds: string[];
+    }>>([]);
 
     // File drag-and-drop state
     const [dropTargetNodeId, setDropTargetNodeId] = useState<string | null>(null);
@@ -352,6 +593,17 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
         };
         window.addEventListener('mindmap:edit-node', handler);
         return () => window.removeEventListener('mindmap:edit-node', handler);
+    }, []);
+
+    // Listen for edit-subnode events
+    useEffect(() => {
+        const handler = (e: Event) => {
+            const detail = (e as CustomEvent).detail;
+            setEditingNodeId(detail.nodeId);
+            setEditingSubNodeId(detail.subNodeId);
+        };
+        window.addEventListener('mindmap:edit-subnode', handler);
+        return () => window.removeEventListener('mindmap:edit-subnode', handler);
     }, []);
 
     useEffect(() => {
@@ -391,15 +643,27 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
     }, [nodeDims]);
 
     // Layout
+    const visibleRootIds = useMemo(() => rootIds.filter(id => !hiddenRootIds.includes(id)), [rootIds, hiddenRootIds]);
     const layout = useMemo(() => {
-        return computeLayout(nodes, rootIds, {
+        return computeLayout(nodes, visibleRootIds, {
             nodeWidth: NODE_WIDTH,
             nodeBaseHeight: MIN_TITLE_HEIGHT,
             subNodeRowHeight: MIN_ROW_HEIGHT,
-            horizontalSpacing: NODE_WIDTH + 80,
+            horizontalSpacing: LEVEL_SPACING,
             verticalSpacing: 24,
-        }, nodeHeights);
-    }, [nodes, rootIds, nodeHeights]);
+        }, nodeHeights, manualPositions);
+    }, [nodes, visibleRootIds, nodeHeights, manualPositions]);
+
+    // Manual positions that override the layout at render time. Roots are left
+    // out: computeLayout already places them at their manual position, and
+    // moves them (with their whole tree) when that would overlap another tree.
+    // Reading a root's raw manual position here would draw it where it asked
+    // to be while its branches sit where the layout put them.
+    const nodeOverrides = useMemo(() => {
+        const overrides = { ...manualPositions };
+        for (const id of rootIds) delete overrides[id];
+        return overrides;
+    }, [manualPositions, rootIds]);
 
     // Compute forest bounding box for centering
     const forestBounds = useMemo(() => {
@@ -412,19 +676,75 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
         return { minY, maxY };
     }, [layout]);
 
+    // Compute total bounds of all nodes (including layout and manual positions)
+    const totalBounds = useMemo(() => {
+        let minX = Infinity, maxX = -Infinity;
+        let minY = Infinity, maxY = -Infinity;
+        let hasNodes = false;
+        for (const [nodeId, dims] of nodeDims) {
+            hasNodes = true;
+            const manual = nodeOverrides[nodeId];
+            const info = layout.get(nodeId);
+            const x = manual ? manual.x : (info ? info.x : 0);
+            const y = manual ? manual.y : (info ? info.y : 0);
+            minX = Math.min(minX, x);
+            maxX = Math.max(maxX, x + (info ? info.width : NODE_WIDTH));
+            minY = Math.min(minY, y);
+            maxY = Math.max(maxY, y + dims.totalHeight);
+        }
+        if (!hasNodes) return { minX: 0, maxX: 0, minY: 0, maxY: 0 };
+        return { minX, maxX, minY, maxY };
+    }, [nodeDims, nodeOverrides, layout]);
+
     const offsetX = dimensions.width * 0.12;
     const forestHeight = forestBounds.maxY - forestBounds.minY;
     const offsetY = dimensions.height / 2 - forestBounds.minY - forestHeight / 2;
 
-    // Wheel zoom
+    const clampViewport = useCallback((newX: number, newY: number, zoom: number) => {
+        let { minX, maxX, minY, maxY } = totalBounds;
+
+        minX += offsetX;
+        maxX += offsetX;
+        minY += offsetY;
+        maxY += offsetY;
+
+        const marginX = Math.min(200, dimensions.width / 2);
+        const marginY = Math.min(200, dimensions.height / 2);
+
+        const limitMinX = marginX - maxX * zoom;
+        const limitMaxX = dimensions.width - marginX - minX * zoom;
+        const limitMinY = marginY - maxY * zoom;
+        const limitMaxY = dimensions.height - marginY - minY * zoom;
+
+        const clamp = (val: number, min: number, max: number) => {
+            if (min > max) return Math.max(max, Math.min(min, val));
+            return Math.max(min, Math.min(max, val));
+        };
+
+        return {
+            x: clamp(newX, limitMinX, limitMaxX),
+            y: clamp(newY, limitMinY, limitMaxY)
+        };
+    }, [totalBounds, offsetX, offsetY, dimensions]);
+
+    // Wheel zoom / pan
     const handleWheel = useCallback(
         (e: Konva.KonvaEventObject<WheelEvent>) => {
             e.evt.preventDefault();
-            const scaleBy = 1.06;
-            const newZoom = e.evt.deltaY < 0 ? stageZoom * scaleBy : stageZoom / scaleBy;
-            zoomViewport(Math.max(0.15, Math.min(3, newZoom)));
+            if (e.evt.ctrlKey || e.evt.metaKey) {
+                const scaleBy = 1.06;
+                const newZoom = e.evt.deltaY < 0 ? stageZoom * scaleBy : stageZoom / scaleBy;
+                zoomViewport(Math.max(0.15, Math.min(3, newZoom)));
+            } else {
+                const clamped = clampViewport(stagePos.x - e.evt.deltaX, stagePos.y - e.evt.deltaY, stageZoom);
+                setViewport({
+                    x: clamped.x,
+                    y: clamped.y,
+                    zoom: stageZoom
+                });
+            }
         },
-        [stageZoom, zoomViewport],
+        [stageZoom, stagePos, zoomViewport, setViewport, clampViewport],
     );
 
     const handleStageDragEnd = useCallback(
@@ -448,6 +768,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                 setEditingSubNodeId(null);
                 setCtxMenu(null);
                 setSelectedBadge(null);
+                setLinkCtxMenu(null);
                 if (linkingSourceId) {
                     setLinkingSource(null);
                     setLinkingMousePos(null);
@@ -471,11 +792,12 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
 
     const handleSubNodeEditCommit = useCallback(
         (nodeId: string, subNodeId: string, text: string) => {
+            pushUndo();
             updateSubNodeText(nodeId, subNodeId, text);
             setEditingSubNodeId(null);
             setEditingNodeId(null);
         },
-        [updateSubNodeText],
+        [pushUndo, updateSubNodeText],
     );
 
     const getScreenPos = useCallback(
@@ -493,18 +815,100 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             if (draggingPos && draggingPos.nodeId === nodeId) {
                 return { x: draggingPos.x, y: draggingPos.y };
             }
-            const manual = manualPositions[nodeId];
+            const manual = nodeOverrides[nodeId];
             if (manual) return { x: manual.x + offsetX, y: manual.y + offsetY };
             const info = layout.get(nodeId);
             if (info) return { x: info.x + offsetX, y: info.y + offsetY };
             return { x: offsetX, y: offsetY };
         },
-        [draggingPos, manualPositions, layout, offsetX, offsetY],
+        [draggingPos, nodeOverrides, layout, offsetX, offsetY],
     );
+
+    // Follow a link — push current state to history, then pan to target node
+    const handleFollowLink = useCallback(
+        (linkId: string) => {
+            const link = links[linkId];
+            if (!link) return;
+
+            // Navigate to the target node
+            const targetId = link.targetId;
+            const targetInfo = layout.get(targetId);
+            const targetDims = nodeDims.get(targetId);
+            if (!targetInfo || !targetDims) return;
+
+            // Push current viewport + selection to history before navigating
+            setNavHistory((prev) => [
+                ...prev,
+                { viewport: { x: stagePos.x, y: stagePos.y, zoom: stageZoom }, selectedNodeIds: [...selectedNodeIds] },
+            ]);
+
+            const tPos = getEffectivePos(targetId);
+            const tCX = tPos.x + NODE_WIDTH / 2;
+            const tCY = tPos.y + targetDims.totalHeight / 2;
+
+            // Centre the target node in the viewport
+            const newX = dimensions.width / 2 - tCX * stageZoom;
+            const newY = dimensions.height / 2 - tCY * stageZoom;
+
+            setViewport({ x: newX, y: newY, zoom: stageZoom });
+            setSelection([targetId]);
+        },
+        [links, layout, nodeDims, getEffectivePos, dimensions, stageZoom, stagePos, selectedNodeIds, setViewport, setSelection],
+    );
+
+    // Trace back — pop and restore the previous viewport + selection
+    const handleTraceBack = useCallback(() => {
+        if (navHistory.length === 0) return;
+        const prev = navHistory[navHistory.length - 1];
+        setNavHistory((h) => h.slice(0, -1));
+        setViewport(prev.viewport);
+        if (prev.selectedNodeIds.length > 0) {
+            setSelection(prev.selectedNodeIds);
+        } else {
+            clearSelection();
+        }
+    }, [navHistory, setViewport, setSelection, clearSelection]);
+
+    // Alt+← keyboard shortcut for trace-back
+    useEffect(() => {
+        const handleTraceBackKey = (e: KeyboardEvent) => {
+            if (e.altKey && e.key === 'ArrowLeft') {
+                const tag = (e.target as HTMLElement)?.tagName;
+                if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+                e.preventDefault();
+                handleTraceBack();
+            }
+        };
+        window.addEventListener('keydown', handleTraceBackKey);
+        return () => window.removeEventListener('keydown', handleTraceBackKey);
+    }, [handleTraceBack]);
+
+    // Center node triggered by RootNodesPanel
+    useEffect(() => {
+        const handler = (e: Event) => {
+            const detail = (e as CustomEvent).detail;
+            const nodeId = detail.nodeId;
+            const targetInfo = layout.get(nodeId);
+            const targetDims = nodeDims.get(nodeId);
+            if (!targetInfo || !targetDims) return;
+
+            const tPos = getEffectivePos(nodeId);
+            const tCX = tPos.x + NODE_WIDTH / 2;
+            const tCY = tPos.y + targetDims.totalHeight / 2;
+
+            const newX = dimensions.width / 2 - tCX * stageZoom;
+            const newY = dimensions.height / 2 - tCY * stageZoom;
+
+            setViewport({ x: newX, y: newY, zoom: stageZoom });
+            setSelection([nodeId]);
+        };
+        window.addEventListener('mindmap:center-node', handler);
+        return () => window.removeEventListener('mindmap:center-node', handler);
+    }, [layout, nodeDims, getEffectivePos, dimensions, stageZoom, setViewport, setSelection]);
 
     // Build edges using effective positions with adaptive anchor selection
     const edgeLines = useMemo(() => {
-        const lines: { key: string; points: number[]; color: string; width: number; targetId: string; entrySide: 'left' | 'right' | 'top' | 'bottom' }[] = [];
+        const lines: { key: string; path: string; color: string; width: number; targetId: string; entrySide: 'left' | 'right' | 'top' | 'bottom' }[] = [];
 
         for (const edge of Object.values(edges)) {
             const sourceInfo = layout.get(edge.sourceId);
@@ -539,16 +943,22 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
 
             // Target center
             const tCenterX = tPos.x + tW / 2;
-            const tCenterY = tPos.y + tH / 2;
             // Source center X is always the horizontal middle
             const sCenterX = sPos.x + sW / 2;
 
             const dx = tCenterX - sCenterX;
-            const dy = tCenterY - sCenterY;
+            // Measure the vertical span against the anchor this edge actually
+            // enters — the target's TITLE centre — not its body centre. On a
+            // node with several checklist rows those are far enough apart to
+            // classify a plainly sideways edge as "mostly vertical" and route
+            // it out through the top of the parent.
+            const dy = (tPos.y + tTitleH / 2) - sCenterY;
 
             // Choose exit side for source
+            // 'horizontal' style forces left/right exits regardless of dy
             let sx: number, sy: number, sDirX: number, sDirY: number;
-            if (Math.abs(dx) >= Math.abs(dy)) {
+            const forceHorizontal = connectorAnchor === 'horizontal';
+            if (forceHorizontal || Math.abs(dx) >= Math.abs(dy)) {
                 // Primarily horizontal
                 if (dx >= 0) {
                     // Child is to the right → exit right
@@ -569,42 +979,35 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             }
 
             // Choose entry side for target
-            let tx: number, ty: number, tDirX: number, tDirY: number;
+            let tx: number, ty: number;
             let entrySide: 'left' | 'right' | 'top' | 'bottom';
-            if (Math.abs(dx) >= Math.abs(dy)) {
+            if (forceHorizontal || Math.abs(dx) >= Math.abs(dy)) {
                 if (dx >= 0) {
                     // Child is to the right → enter left
-                    tx = tPos.x; ty = tPos.y + tTitleH / 2; tDirX = -1; tDirY = 0;
+                    tx = tPos.x; ty = tPos.y + tTitleH / 2;
                     entrySide = 'left';
                 } else {
                     // Child is to the left → enter right
-                    tx = tPos.x + tW; ty = tPos.y + tTitleH / 2; tDirX = 1; tDirY = 0;
+                    tx = tPos.x + tW; ty = tPos.y + tTitleH / 2;
                     entrySide = 'right';
                 }
             } else {
                 if (dy >= 0) {
                     // Child is below → enter top
-                    tx = tPos.x + tW / 2; ty = tPos.y; tDirX = 0; tDirY = -1;
+                    tx = tPos.x + tW / 2; ty = tPos.y;
                     entrySide = 'top';
                 } else {
                     // Child is above → enter bottom
-                    tx = tPos.x + tW / 2; ty = tPos.y + tH; tDirX = 0; tDirY = 1;
+                    tx = tPos.x + tW / 2; ty = tPos.y + tH;
                     entrySide = 'bottom';
                 }
             }
 
-            // Control point offset proportional to distance, clamped
-            const dist = Math.sqrt(dx * dx + dy * dy);
-            const cp = Math.max(30, Math.min(80, dist * 0.3));
-
-            const cp1x = sx + sDirX * cp;
-            const cp1y = sy + sDirY * cp;
-            const cp2x = tx + tDirX * cp;
-            const cp2y = ty + tDirY * cp;
+            const path = connectorPath(lineStyle, sx, sy, tx, ty, sDirX, sDirY);
 
             lines.push({
                 key: edge.id,
-                points: [sx, sy, cp1x, cp1y, cp2x, cp2y, tx, ty],
+                path,
                 color: isPromoted ? COLORS.edgePromoted : COLORS.edgeColor,
                 width: isPromoted ? 2 : 1.5,
                 targetId: edge.targetId,
@@ -613,11 +1016,11 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
         }
 
         return lines;
-    }, [edges, layout, nodes, nodeDims, getEffectivePos, COLORS]);
+    }, [edges, layout, nodes, nodeDims, getEffectivePos, COLORS, connectorAnchor, lineStyle]);
 
     // ── Associative link lines ────────────────────────────────────────────
     const linkLines = useMemo(() => {
-        const result: { id: string; points: number[]; midX: number; midY: number }[] = [];
+        const result: { id: string; path: string; midX: number; midY: number }[] = [];
         for (const link of Object.values(links)) {
             const sInfo = layout.get(link.sourceId);
             const tInfo = layout.get(link.targetId);
@@ -637,8 +1040,9 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             const tCenterX = tPos.x + tW / 2, tCenterY = tPos.y + tH / 2;
             const dx = tCenterX - sCenterX, dy = tCenterY - sCenterY;
 
+            const fh = connectorAnchor === 'horizontal';
             let sx: number, sy: number, sDirX: number, sDirY: number;
-            if (Math.abs(dx) >= Math.abs(dy)) {
+            if (fh || Math.abs(dx) >= Math.abs(dy)) {
                 if (dx >= 0) { sx = sPos.x + sW; sy = sCenterY; sDirX = 1; sDirY = 0; }
                 else { sx = sPos.x; sy = sCenterY; sDirX = -1; sDirY = 0; }
             } else {
@@ -646,39 +1050,41 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                 else { sx = sCenterX; sy = sPos.y; sDirX = 0; sDirY = -1; }
             }
 
-            let tx: number, ty: number, tDirX: number, tDirY: number;
-            if (Math.abs(dx) >= Math.abs(dy)) {
-                if (dx >= 0) { tx = tPos.x; ty = tCenterY; tDirX = -1; tDirY = 0; }
-                else { tx = tPos.x + tW; ty = tCenterY; tDirX = 1; tDirY = 0; }
+            let tx: number, ty: number;
+            if (fh || Math.abs(dx) >= Math.abs(dy)) {
+                if (dx >= 0) { tx = tPos.x; ty = tCenterY; }
+                else { tx = tPos.x + tW; ty = tCenterY; }
             } else {
-                if (dy >= 0) { tx = tCenterX; ty = tPos.y; tDirX = 0; tDirY = -1; }
-                else { tx = tCenterX; ty = tPos.y + tH; tDirX = 0; tDirY = 1; }
+                if (dy >= 0) { tx = tCenterX; ty = tPos.y; }
+                else { tx = tCenterX; ty = tPos.y + tH; }
             }
 
-            const dist = Math.sqrt(dx * dx + dy * dy);
-            const cp = Math.max(30, Math.min(80, dist * 0.3));
-            const cp1x = sx + sDirX * cp, cp1y = sy + sDirY * cp;
-            const cp2x = tx + tDirX * cp, cp2y = ty + tDirY * cp;
+            const path = connectorPath(lineStyle, sx, sy, tx, ty, sDirX, sDirY);
 
-            // Bezier midpoint at t=0.5
-            const midX = 0.125 * sx + 0.375 * cp1x + 0.375 * cp2x + 0.125 * tx;
-            const midY = 0.125 * sy + 0.375 * cp1y + 0.375 * cp2y + 0.125 * ty;
+            // For bezier, both handles sit on the halfway line, so B(0.5)
+            // reduces to the plain midpoint of the two anchors. Orthogonal
+            // routes are measured at their trunk instead.
+            const midX = lineStyle === 'orthogonal'
+                ? orthoPoints(sx, sy, tx, ty, sDirX, sDirY)[2]
+                : (sx + tx) / 2;
+            const midY = (sy + ty) / 2;
 
             result.push({
                 id: link.id,
-                points: [sx, sy, cp1x, cp1y, cp2x, cp2y, tx, ty],
+                path,
                 midX,
                 midY,
             });
         }
         return result;
-    }, [links, layout, nodeDims, getEffectivePos]);
+    }, [links, layout, nodeDims, getEffectivePos, connectorAnchor, lineStyle]);
 
     // ── File drag-and-drop handlers ────────────────────────────────────────
     const handleFileDragOver = useCallback(
         (e: React.DragEvent<HTMLDivElement>) => {
             if (!e.dataTransfer.types.includes('Files')) return;
             e.preventDefault();
+            e.stopPropagation();
             e.dataTransfer.dropEffect = 'copy';
 
             // Hit-test against nodes to find drop target
@@ -692,7 +1098,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             let hitNodeId: string | null = null;
             for (const [nodeId, info] of layout) {
                 const pos = (() => {
-                    const manual = manualPositions[nodeId];
+                    const manual = nodeOverrides[nodeId];
                     if (manual) return { x: manual.x + offsetX, y: manual.y + offsetY };
                     return { x: info.x + offsetX, y: info.y + offsetY };
                 })();
@@ -708,7 +1114,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             }
             setDropTargetNodeId(hitNodeId);
         },
-        [stageRef, stagePos, stageZoom, layout, manualPositions, nodeDims, offsetX, offsetY],
+        [stageRef, stagePos, stageZoom, layout, nodeOverrides, nodeDims, offsetX, offsetY],
     );
 
     const handleFileDragLeave = useCallback(() => {
@@ -717,7 +1123,9 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
 
     const handleFileDrop = useCallback(
         (e: React.DragEvent<HTMLDivElement>) => {
+            if (!e.dataTransfer.types.includes('Files')) return;
             e.preventDefault();
+            e.stopPropagation();
             setDropTargetNodeId(null);
             if (!e.dataTransfer.files.length) return;
 
@@ -732,7 +1140,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             let hitNodeId: string | null = null;
             for (const [nodeId, info] of layout) {
                 const pos = (() => {
-                    const manual = manualPositions[nodeId];
+                    const manual = nodeOverrides[nodeId];
                     if (manual) return { x: manual.x + offsetX, y: manual.y + offsetY };
                     return { x: info.x + offsetX, y: info.y + offsetY };
                 })();
@@ -755,7 +1163,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                 addAttachmentSubNode(hitNodeId, filePath, file.name);
             }
         },
-        [stageRef, stagePos, stageZoom, layout, manualPositions, nodeDims, offsetX, offsetY, pushUndo, addAttachmentSubNode],
+        [stageRef, stagePos, stageZoom, layout, nodeOverrides, nodeDims, offsetX, offsetY, pushUndo, addAttachmentSubNode],
     );
 
     return (
@@ -763,6 +1171,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             ref={containerRef}
             className="canvas-container"
             style={{ background: COLORS.canvasBg }}
+            onDragEnter={handleFileDragOver}
             onDragOver={handleFileDragOver}
             onDragLeave={handleFileDragLeave}
             onDrop={handleFileDrop}
@@ -772,6 +1181,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                 width={dimensions.width}
                 height={dimensions.height}
                 draggable={!linkingSourceId}
+                dragBoundFunc={(pos) => clampViewport(pos.x, pos.y, stageZoom)}
                 scaleX={stageZoom}
                 scaleY={stageZoom}
                 x={stagePos.x}
@@ -798,13 +1208,13 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                 <Layer>
                     {/* Edges */}
                     {edgeLines.map((line) => (
-                        <Line
+                        <Path
                             key={line.key}
-                            points={line.points}
+                            data={line.path}
                             stroke={line.color}
                             strokeWidth={line.width}
-                            bezier
                             lineCap="round"
+                            lineJoin="round"
                             opacity={0.7}
                         />
                     ))}
@@ -816,15 +1226,25 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                         return (
                             <Group key={`link-${ll.id}`}>
                                 {/* Invisible thick hit area */}
-                                <Line
-                                    points={ll.points}
+                                <Path
+                                    data={ll.path}
                                     stroke="transparent"
                                     strokeWidth={12}
-                                    bezier
                                     lineCap="round"
+                                    lineJoin="round"
                                     onClick={(e) => {
                                         e.cancelBubble = true;
                                         selectLink(ll.id);
+                                    }}
+                                    onContextMenu={(e) => {
+                                        e.evt.preventDefault();
+                                        e.cancelBubble = true;
+                                        selectLink(ll.id);
+                                        setLinkCtxMenu({
+                                            x: e.evt.clientX,
+                                            y: e.evt.clientY,
+                                            linkId: ll.id,
+                                        });
                                     }}
                                     onMouseEnter={(e) => {
                                         setHoveredLinkId(ll.id);
@@ -838,13 +1258,13 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                     }}
                                 />
                                 {/* Visible dotted line */}
-                                <Line
-                                    points={ll.points}
-                                    stroke={isSelected ? COLORS.edgePromoted : COLORS.edgeColor}
+                                <Path
+                                    data={ll.path}
+                                    stroke={isSelected ? COLORS.linkColorSelected : COLORS.linkColor}
                                     strokeWidth={isSelected ? 2 : 1.5}
                                     dash={[6, 4]}
-                                    bezier
                                     lineCap="round"
+                                    lineJoin="round"
                                     opacity={isHovered ? 1 : 0.6}
                                     listening={false}
                                 />
@@ -863,9 +1283,10 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                         return (
                             <Line
                                 points={[sCX, sCY, linkingMousePos.x, linkingMousePos.y]}
-                                stroke={COLORS.edgePromoted}
+                                stroke={COLORS.linkColorSelected}
                                 strokeWidth={1.5}
                                 dash={[6, 4]}
+                                lineCap="round"
                                 opacity={0.5}
                                 listening={false}
                             />
@@ -896,7 +1317,8 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                         const dims = nodeDims.get(nodeId)!;
                         const titleH = dims.titleHeight;
                         const h = dims.totalHeight;
-                        const flatSubs = flattenSubNodes(node.subNodes);
+                        const isSubNodesHidden = !!node.subNodesCollapsed && node.subNodes.length > 0;
+                        const flatSubs = isSubNodesHidden ? [] : flattenSubNodes(node.subNodes);
 
                         return (
                             <Group
@@ -927,7 +1349,8 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                     // Shift+drag = start linking
                                     if (e.evt.shiftKey) {
                                         e.target.stopDrag();
-                                        pushUndo();
+                                        // No document change yet — the undo entry
+                                        // is pushed when the link is created.
                                         setLinkingSource(nodeId);
                                         return;
                                     }
@@ -940,13 +1363,180 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                         x: e.target.x(),
                                         y: e.target.y(),
                                     });
+
+                                    const stage = e.target.getStage();
+                                    if (!stage) return;
+                                    const pointerPos = stage.getPointerPosition();
+                                    if (!pointerPos) return;
+                                    
+                                    const mouseX = (pointerPos.x - stagePos.x) / stageZoom;
+                                    const mouseY = (pointerPos.y - stagePos.y) / stageZoom;
+
+                                    let hitNodeId: string | null = null;
+                                    for (const [otherNodeId, info] of layout) {
+                                        if (otherNodeId === nodeId) continue;
+                                        
+                                        // Check bounds
+                                        const pos = (() => {
+                                            const manual = nodeOverrides[otherNodeId];
+                                            if (manual) return { x: manual.x + offsetX, y: manual.y + offsetY };
+                                            return { x: info.x + offsetX, y: info.y + offsetY };
+                                        })();
+                                        const dims = nodeDims.get(otherNodeId);
+                                        if (!dims) continue;
+
+                                        if (
+                                            mouseX >= pos.x && mouseX <= pos.x + NODE_WIDTH &&
+                                            mouseY >= pos.y && mouseY <= pos.y + dims.totalHeight
+                                        ) {
+                                            hitNodeId = otherNodeId;
+                                            break;
+                                        }
+                                    }
+                                    setDropTargetNodeId(hitNodeId);
                                 }}
                                 onDragEnd={(e) => {
                                     e.cancelBubble = true;
                                     setDraggingPos(null);
-                                    const newX = e.target.x() - offsetX;
-                                    const newY = e.target.y() - offsetY;
-                                    setNodePosition(nodeId, newX, newY);
+
+                                    if (dropTargetNodeId && dropTargetNodeId !== nodes[nodeId]?.parentId) {
+                                        let isDescendant = false;
+                                        let curr: MindMapNode | undefined = nodes[dropTargetNodeId];
+                                        while (curr) {
+                                            if (curr.id === nodeId) {
+                                                isDescendant = true; break;
+                                            }
+                                            curr = curr.parentId ? nodes[curr.parentId] : undefined;
+                                        }
+
+                                        if (!isDescendant && nodeId !== dropTargetNodeId) {
+                                            reparentNode(nodeId, dropTargetNodeId);
+                                            // Ensure node snaps to its new layer level hierarchy
+                                            useMindMapStore.setState((s) => {
+                                                delete s.manualPositions[nodeId];
+                                            });
+                                            
+                                            if (rootIds.includes(dropTargetNodeId)) {
+                                                const parentX = (layout.get(dropTargetNodeId)?.x ?? 0) + offsetX;
+                                                const dropCenterX = e.target.x() + NODE_WIDTH / 2;
+                                                const parentCenterX = parentX + NODE_WIDTH / 2;
+                                                setNodeSide(nodeId, dropCenterX < parentCenterX ? 'left' : 'right');
+                                            }
+                                        }
+                                    } else {
+                                        // --- Side detection & Sibling reorder detection ---
+                                        const draggedNode = nodes[nodeId];
+                                        const isRootNode = rootIds.includes(nodeId);
+                                        
+                                        // 1. Detect side if child of root
+                                        let currentSide: 'left' | 'right' = draggedNode?.side || 'right';
+                                        if (!isRootNode && draggedNode?.parentId) {
+                                            const parent = nodes[draggedNode.parentId];
+                                            if (parent && !parent.parentId) { // Parent is root
+                                                const parentX = (layout.get(parent.id)?.x ?? 0) + offsetX;
+                                                const dropCenterX = e.target.x() + NODE_WIDTH / 2;
+                                                const parentCenterX = parentX + NODE_WIDTH / 2;
+                                                const newSide = dropCenterX < parentCenterX ? 'left' : 'right';
+                                                if (newSide !== currentSide) {
+                                                    setNodeSide(nodeId, newSide);
+                                                    currentSide = newSide;
+                                                }
+                                            }
+                                        }
+
+                                        const siblings = isRootNode
+                                            ? rootIds
+                                            : (draggedNode?.parentId ? nodes[draggedNode.parentId]?.children : null);
+
+                                        if (siblings && siblings.length > 1) {
+                                            // 2. Filter siblings to only those on the SAME SIDE
+                                            const filteredSiblings = isRootNode 
+                                                ? siblings 
+                                                : siblings.filter(s => {
+                                                    if (s === nodeId) return true; // keep self for index calc
+                                                    return (nodes[s]?.side || 'right') === currentSide;
+                                                });
+
+                                            if (filteredSiblings.length > 1) {
+                                                const dropY = e.target.y();
+
+                                                // Build array of { id, midY } for each sibling on the same side except the dragged one
+                                                const siblingMids: { id: string; midY: number }[] = [];
+                                                for (const sibId of filteredSiblings) {
+                                                    if (sibId === nodeId) continue;
+                                                    const sibPos = (() => {
+                                                        const m = nodeOverrides[sibId];
+                                                        if (m) return { x: m.x + offsetX, y: m.y + offsetY };
+                                                        const li = layout.get(sibId);
+                                                        if (li) return { x: li.x + offsetX, y: li.y + offsetY };
+                                                        return { x: offsetX, y: offsetY };
+                                                    })();
+                                                    const sibDim = nodeDims.get(sibId);
+                                                    const h = sibDim ? sibDim.totalHeight : 40;
+                                                    siblingMids.push({ id: sibId, midY: sibPos.y + h / 2 });
+                                                }
+
+                                                // Sort by midY
+                                                siblingMids.sort((a, b) => a.midY - b.midY);
+
+                                                // Find insertion index in the filtered list
+                                                let targetIdxInFiltered = siblingMids.length;
+                                                for (let i = 0; i < siblingMids.length; i++) {
+                                                    if (dropY < siblingMids[i].midY) {
+                                                        targetIdxInFiltered = i;
+                                                        break;
+                                                    }
+                                                }
+
+                                                const origIdxInFiltered = filteredSiblings.indexOf(nodeId);
+                                                
+                                                if (targetIdxInFiltered !== origIdxInFiltered) {
+                                                    // moveChildToIndex/moveRootToIndex splice against the full
+                                                    // sibling array, so translate the same-side index back to a
+                                                    // global one: insert before whichever sibling currently sits
+                                                    // at targetIdxInFiltered.
+                                                    let globalTargetIdx: number;
+                                                    if (targetIdxInFiltered < siblingMids.length) {
+                                                        const targetSibId = siblingMids[targetIdxInFiltered].id;
+                                                        globalTargetIdx = siblings.indexOf(targetSibId);
+                                                    } else {
+                                                        globalTargetIdx = siblings.length;
+                                                    }
+
+                                                    const origGlobalIdx = siblings.indexOf(nodeId);
+                                                    
+                                                    if (globalTargetIdx !== origGlobalIdx) {
+                                                        pushUndo();
+                                                        if (isRootNode) {
+                                                            moveRootToIndex(nodeId, globalTargetIdx);
+                                                        } else {
+                                                            moveChildToIndex(nodeId, globalTargetIdx);
+                                                        }
+                                                        
+                                                        const state = useMindMapStore.getState();
+                                                        if (state.manualPositions[nodeId]) {
+                                                            useMindMapStore.setState((s) => {
+                                                                delete s.manualPositions[nodeId];
+                                                            });
+                                                        }
+                                                        setDropTargetNodeId(null);
+                                                        return; // Done
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Plain move (no reparent, no reorder):
+                                        // pin the node where it was dropped.
+                                        // Without this the drag is discarded and
+                                        // the node snaps back to auto-layout.
+                                        setNodePosition(
+                                            nodeId,
+                                            e.target.x() - offsetX,
+                                            e.target.y() - offsetY,
+                                        );
+                                    }
+                                    setDropTargetNodeId(null);
                                 }}
                                 onContextMenu={(e) => {
                                     e.evt.preventDefault();
@@ -1009,7 +1599,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                     width={NODE_WIDTH}
                                     height={h}
                                     fill={COLORS.nodeBg}
-                                    stroke={isRoot ? darkenHex(node.style.fillColor) : COLORS.nodeBorder}
+                                    stroke={darkenHex(node.style.fillColor)}
                                     strokeWidth={1}
                                     cornerRadius={BORDER_RADIUS}
                                 />
@@ -1018,17 +1608,17 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                 <Rect
                                     width={NODE_WIDTH}
                                     height={titleH}
-                                    fill={isRoot ? node.style.fillColor : COLORS.titleBg}
+                                    fill={node.style.fillColor}
                                     cornerRadius={
-                                        flatSubs.length > 0
+                                        (flatSubs.length > 0 || isSubNodesHidden)
                                             ? [BORDER_RADIUS, BORDER_RADIUS, 0, 0]
                                             : BORDER_RADIUS
                                     }
                                 />
-                                {flatSubs.length > 0 && (
+                                {(flatSubs.length > 0 || isSubNodesHidden) && (
                                     <Line
                                         points={[0, titleH, NODE_WIDTH, titleH]}
-                                        stroke={isRoot ? darkenHex(node.style.fillColor) : COLORS.nodeBorder}
+                                        stroke={darkenHex(node.style.fillColor)}
                                         strokeWidth={1}
                                         listening={false}
                                     />
@@ -1042,7 +1632,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                     fontSize={isRoot ? 15 : 13}
                                     fontFamily="Inter, sans-serif"
                                     fontStyle={isRoot ? 'bold' : '600'}
-                                    fill={isPromotedCompleted ? COLORS.rowTextChecked : (isRoot ? COLORS.rootText : COLORS.titleText)}
+                                    fill={isPromotedCompleted ? COLORS.rowTextChecked : getContrastColor(node.style.fillColor)}
                                     textDecoration={isPromotedCompleted ? 'line-through' : ''}
                                     verticalAlign="middle"
                                     wrap="none"
@@ -1407,6 +1997,43 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                     );
                                 })()}
 
+                                {/* Collapsed sub-items indicator */}
+                                {isSubNodesHidden && (
+                                    <Group
+                                        y={titleH}
+                                        onClick={(e) => {
+                                            e.cancelBubble = true;
+                                            useMindMapStore.getState().toggleSubNodesCollapsed(nodeId);
+                                        }}
+                                        onMouseEnter={(e) => {
+                                            const c = e.target.getStage()?.container();
+                                            if (c) c.style.cursor = 'pointer';
+                                        }}
+                                        onMouseLeave={(e) => {
+                                            const c = e.target.getStage()?.container();
+                                            if (c) c.style.cursor = 'default';
+                                        }}
+                                    >
+                                        <Rect
+                                            width={NODE_WIDTH}
+                                            height={20}
+                                            fill="transparent"
+                                        />
+                                        <Text
+                                            x={ROW_PADDING_X}
+                                            y={0}
+                                            width={NODE_WIDTH - ROW_PADDING_X * 2}
+                                            height={20}
+                                            text={`▸ ${node.subNodes.length} item${node.subNodes.length !== 1 ? 's' : ''}`}
+                                            fontSize={10}
+                                            fontFamily="Inter, sans-serif"
+                                            fontStyle="normal"
+                                            fill={COLORS.rowTextChecked}
+                                            verticalAlign="middle"
+                                        />
+                                    </Group>
+                                )}
+
                                 {/* Add item button */}
                                 <Group
                                     y={h - 2}
@@ -1414,7 +2041,8 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                         if (linkingSourceId && linkingSourceId !== nodeId) return;
                                         e.cancelBubble = true;
                                         pushUndo();
-                                        addSubNode(nodeId);
+                                        const newSubId = addSubNode(nodeId);
+                                        window.dispatchEvent(new CustomEvent('mindmap:edit-subnode', { detail: { nodeId, subNodeId: newSubId } }));
                                     }}
                                     onMouseUp={(e) => {
                                         if (linkingSourceId && linkingSourceId !== nodeId) return;
@@ -1456,31 +2084,11 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                 const isRoot = rootIds.includes(editingNodeId);
                 const titleH = dims.titleHeight;
                 return (
-                    <textarea
+                    <InlineEditor
                         key={`edit-${editingNodeId}`}
-                        ref={(el) => {
-                            if (el) {
-                                el.focus();
-                                el.select();
-                                el.style.height = 'auto';
-                                el.style.height = `${el.scrollHeight}px`;
-                            }
-                        }}
                         defaultValue={nodes[editingNodeId]?.text || ''}
-                        onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !e.shiftKey) {
-                                e.preventDefault();
-                                handleEditCommit((e.target as HTMLTextAreaElement).value);
-                            } else if (e.key === 'Escape') setEditingNodeId(null);
-                            e.stopPropagation();
-                        }}
-                        onInput={(e) => {
-                            const el = e.target as HTMLTextAreaElement;
-                            el.style.height = 'auto';
-                            el.style.height = `${el.scrollHeight}px`;
-                        }}
-                        onBlur={(e) => handleEditCommit(e.target.value)}
-                        rows={1}
+                        onCommit={handleEditCommit}
+                        onCancel={() => setEditingNodeId(null)}
                         style={{
                             position: 'absolute',
                             left: pos.x + 1,
@@ -1495,15 +2103,10 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                             fontFamily: 'Inter, sans-serif',
                             fontWeight: isRoot ? 700 : 600,
                             lineHeight: `${LINE_HEIGHT_FACTOR}`,
-                            color: isRoot ? COLORS.rootText : COLORS.titleText,
-                            background: isRoot ? (nodes[editingNodeId]?.style.fillColor ?? '#6c63ff') : COLORS.titleBg,
+                            color: getContrastColor(nodes[editingNodeId]?.style.fillColor ?? '#6c63ff'),
+                            background: nodes[editingNodeId]?.style.fillColor ?? '#6c63ff',
                             border: `2px solid ${COLORS.selectedRing}`,
                             borderRadius: `${BORDER_RADIUS * stageZoom}px`,
-                            outline: 'none',
-                            boxSizing: 'border-box' as const,
-                            zIndex: 1000,
-                            resize: 'none' as const,
-                            overflow: 'hidden',
                         }}
                     />
                 );
@@ -1526,31 +2129,11 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                 const indent = depth * 14;
 
                 return (
-                    <textarea
+                    <InlineEditor
                         key={`edit-sn-${editingSubNodeId}`}
-                        ref={(el) => {
-                            if (el) {
-                                el.focus();
-                                el.select();
-                                el.style.height = 'auto';
-                                el.style.height = `${el.scrollHeight}px`;
-                            }
-                        }}
                         defaultValue={sn?.text || ''}
-                        onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !e.shiftKey) {
-                                e.preventDefault();
-                                handleSubNodeEditCommit(editingNodeId, editingSubNodeId, (e.target as HTMLTextAreaElement).value);
-                            } else if (e.key === 'Escape') { setEditingSubNodeId(null); setEditingNodeId(null); }
-                            e.stopPropagation();
-                        }}
-                        onInput={(e) => {
-                            const el = e.target as HTMLTextAreaElement;
-                            el.style.height = 'auto';
-                            el.style.height = `${el.scrollHeight}px`;
-                        }}
-                        onBlur={(e) => handleSubNodeEditCommit(editingNodeId, editingSubNodeId, e.target.value)}
-                        rows={1}
+                        onCommit={(val) => handleSubNodeEditCommit(editingNodeId, editingSubNodeId, val)}
+                        onCancel={() => { setEditingSubNodeId(null); setEditingNodeId(null); }}
                         style={{
                             position: 'absolute',
                             left: pos.x + 1,
@@ -1563,12 +2146,12 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                             paddingRight: ROW_PADDING_X * stageZoom,
                             fontSize: `${12 * stageZoom}px`,
                             fontFamily: 'Inter, sans-serif',
+                            fontWeight: 400,
                             lineHeight: `${LINE_HEIGHT_FACTOR}`,
-                            color: COLORS.rowText,
-                            background: COLORS.rowBg,
+                            color: theme === 'dark' ? '#e8e8ed' : '#333340',
+                            background: theme === 'dark' ? '#1e1e2a' : '#ffffff',
                             border: `2px solid ${COLORS.selectedRing}`,
                             borderRadius: `4px`,
-                            outline: 'none',
                             boxSizing: 'border-box' as const,
                             zIndex: 1000,
                             resize: 'none' as const,
@@ -1596,6 +2179,56 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                         });
                     }}
                 />
+            )}
+
+            {/* Link context menu */}
+            {linkCtxMenu && (
+                <>
+                    <div className="ctx-backdrop" onClick={() => setLinkCtxMenu(null)} />
+                    <ContextMenuSurface x={linkCtxMenu.x} y={linkCtxMenu.y}>
+                        <button
+                            className="ctx-item"
+                            onClick={() => {
+                                handleFollowLink(linkCtxMenu.linkId);
+                                setLinkCtxMenu(null);
+                            }}
+                        >
+                            → Follow Link
+                        </button>
+                        {navHistory.length > 0 && (
+                            <button
+                                className="ctx-item"
+                                onClick={() => {
+                                    handleTraceBack();
+                                    setLinkCtxMenu(null);
+                                }}
+                            >
+                                ← Trace Back
+                            </button>
+                        )}
+                        <button
+                            className="ctx-item ctx-danger"
+                            onClick={() => {
+                                pushUndo();
+                                deleteLink(linkCtxMenu.linkId);
+                                setLinkCtxMenu(null);
+                            }}
+                        >
+                            ✕ Delete Link
+                        </button>
+                    </ContextMenuSurface>
+                </>
+            )}
+
+            {/* Floating trace-back button — visible when nav history is non-empty */}
+            {navHistory.length > 0 && (
+                <button
+                    className="nav-back-btn"
+                    title="Trace Back (Alt + ←)"
+                    onClick={handleTraceBack}
+                >
+                    ← Back
+                </button>
             )}
 
             {/* Date Time Picker */}

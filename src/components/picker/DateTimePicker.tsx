@@ -73,7 +73,9 @@ export function DateTimePicker({ x, y, nodeId, subNodeId, onClose }: DateTimePic
     }, [granularity]);
 
     const handleSave = () => {
-        if (startValue || endValue) {
+        // Clearing both fields is a real edit — it removes the time from the
+        // sub-item. Only skip when there was nothing to change either way.
+        if (startValue || endValue || existingStart || existingEnd) {
             pushUndo();
             // Send null instead of empty string if a field is cleared
             updateSubNodeTimes(

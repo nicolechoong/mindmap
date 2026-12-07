@@ -13,14 +13,28 @@ export interface ElectronAPI {
     onMenuAction: (callback: (action: string) => void) => () => void;
     openPath: (filePath: string) => Promise<void>;
     pickFile: () => Promise<{ filePath: string; fileName: string } | null>;
+    confirmClose: () => Promise<'save' | 'dont-save' | 'cancel'>;
     getFilePath: (file: File) => string;
     // Library
     libraryList: () => Promise<{ name: string; filePath: string; updatedAt: string }[]>;
     libraryCreate: (title: string) => Promise<{ filePath: string }>;
-    libraryRename: (oldPath: string, newName: string) => Promise<{ filePath: string }>;
-    libraryDelete: (targetPath: string) => Promise<{ success: boolean }>;
-    libraryRead: (targetPath: string) => Promise<{ content: string }>;
-    libraryUpdate: (targetPath: string, content: string) => Promise<{ success: boolean }>;
+    libraryRename: (filePath: string, newName: string) => Promise<{ filePath: string }>;
+    libraryDelete: (filePath: string) => Promise<void>;
+    libraryRead: (filePath: string) => Promise<{ filePath: string; content: string }>;
+    libraryUpdate: (filePath: string, content: string) => Promise<{ success: boolean }>;
+    // App Config
+    getLastOpened: () => Promise<string | null>;
+    clearLastOpened: () => Promise<void>;
+    // App Settings
+    getSettings: () => Promise<{
+        libraryPath: string;
+        defaultConnectorStyle: 'bezier' | 'orthogonal' | 'horizontal';
+        autoSaveInterval: 0 | 30 | 60 | 300;
+        theme: 'light' | 'dark';
+        inheritParentColor: boolean;
+    }>;
+    setSettings: (patch: Record<string, unknown>) => Promise<void>;
+    pickFolder: () => Promise<string | null>;
 }
 
 const electronAPI: ElectronAPI = {
@@ -35,28 +49,34 @@ const electronAPI: ElectronAPI = {
     exportMindmap: (data: string) => ipcRenderer.invoke('export:mindmap', data),
     openPath: (filePath: string) => ipcRenderer.invoke('shell:openPath', filePath),
     pickFile: () => ipcRenderer.invoke('dialog:pickFile'),
+    confirmClose: () => ipcRenderer.invoke('dialog:confirmClose'),
     getFilePath: (file: File) => webUtils.getPathForFile(file),
     // Library
     libraryList: () => ipcRenderer.invoke('library:list'),
     libraryCreate: (title: string) => ipcRenderer.invoke('library:create', title),
-    libraryRename: (oldPath: string, newName: string) => ipcRenderer.invoke('library:rename', oldPath, newName),
-    libraryDelete: (targetPath: string) => ipcRenderer.invoke('library:delete', targetPath),
-    libraryRead: (targetPath: string) => ipcRenderer.invoke('library:read', targetPath),
-    libraryUpdate: (targetPath: string, content: string) => ipcRenderer.invoke('library:update', targetPath, content),
+    libraryRename: (filePath: string, newName: string) => ipcRenderer.invoke('library:rename', filePath, newName),
+    libraryDelete: (filePath: string) => ipcRenderer.invoke('library:delete', filePath),
+    libraryRead: (filePath: string) => ipcRenderer.invoke('library:read', filePath),
+    libraryUpdate: (filePath: string, content: string) => ipcRenderer.invoke('library:update', filePath, content),
+    // App Config
+    getLastOpened: () => ipcRenderer.invoke('app:getLastOpened'),
+    clearLastOpened: () => ipcRenderer.invoke('app:clearLastOpened'),
+    // App Settings
+    getSettings: () => ipcRenderer.invoke('app:getSettings'),
+    setSettings: (patch: Record<string, unknown>) => ipcRenderer.invoke('app:setSettings', patch),
+    pickFolder: () => ipcRenderer.invoke('app:pickFolder'),
     onMenuAction: (callback: (action: string) => void) => {
         const actions = [
             'menu:new', 'menu:open', 'menu:save', 'menu:saveAs',
             'menu:exportMindmap', 'menu:exportPng', 'menu:exportJpg', 'menu:exportMarkdown', 'menu:exportJson',
             'menu:undo', 'menu:redo', 'menu:tidyUp',
-            'menu:expandAll',
+            'menu:expandAll', 'menu:collapseAll',
             'menu:zoomIn', 'menu:zoomOut', 'menu:zoomReset',
             'menu:toggleTheme', 'menu:showShortcuts',
             'menu:toggleCalendar',
             'menu:toggleCalendarSplit',
+            'menu:openSettings',
         ];
-        const handler = (_event: Electron.IpcRendererEvent) => {
-            // The channel name IS the action
-        };
         const handlers = actions.map((action) => {
             const h = () => callback(action.replace('menu:', ''));
             ipcRenderer.on(action, h);

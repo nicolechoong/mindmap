@@ -654,6 +654,17 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
         }, nodeHeights, manualPositions);
     }, [nodes, visibleRootIds, nodeHeights, manualPositions]);
 
+    // Manual positions that override the layout at render time. Roots are left
+    // out: computeLayout already places them at their manual position, and
+    // moves them (with their whole tree) when that would overlap another tree.
+    // Reading a root's raw manual position here would draw it where it asked
+    // to be while its branches sit where the layout put them.
+    const nodeOverrides = useMemo(() => {
+        const overrides = { ...manualPositions };
+        for (const id of rootIds) delete overrides[id];
+        return overrides;
+    }, [manualPositions, rootIds]);
+
     // Compute forest bounding box for centering
     const forestBounds = useMemo(() => {
         let minY = Infinity, maxY = -Infinity;
@@ -672,7 +683,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
         let hasNodes = false;
         for (const [nodeId, dims] of nodeDims) {
             hasNodes = true;
-            const manual = manualPositions[nodeId];
+            const manual = nodeOverrides[nodeId];
             const info = layout.get(nodeId);
             const x = manual ? manual.x : (info ? info.x : 0);
             const y = manual ? manual.y : (info ? info.y : 0);
@@ -683,7 +694,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
         }
         if (!hasNodes) return { minX: 0, maxX: 0, minY: 0, maxY: 0 };
         return { minX, maxX, minY, maxY };
-    }, [nodeDims, manualPositions, layout]);
+    }, [nodeDims, nodeOverrides, layout]);
 
     const offsetX = dimensions.width * 0.12;
     const forestHeight = forestBounds.maxY - forestBounds.minY;
@@ -804,13 +815,13 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             if (draggingPos && draggingPos.nodeId === nodeId) {
                 return { x: draggingPos.x, y: draggingPos.y };
             }
-            const manual = manualPositions[nodeId];
+            const manual = nodeOverrides[nodeId];
             if (manual) return { x: manual.x + offsetX, y: manual.y + offsetY };
             const info = layout.get(nodeId);
             if (info) return { x: info.x + offsetX, y: info.y + offsetY };
             return { x: offsetX, y: offsetY };
         },
-        [draggingPos, manualPositions, layout, offsetX, offsetY],
+        [draggingPos, nodeOverrides, layout, offsetX, offsetY],
     );
 
     // Follow a link — push current state to history, then pan to target node
@@ -1087,7 +1098,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             let hitNodeId: string | null = null;
             for (const [nodeId, info] of layout) {
                 const pos = (() => {
-                    const manual = manualPositions[nodeId];
+                    const manual = nodeOverrides[nodeId];
                     if (manual) return { x: manual.x + offsetX, y: manual.y + offsetY };
                     return { x: info.x + offsetX, y: info.y + offsetY };
                 })();
@@ -1103,7 +1114,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             }
             setDropTargetNodeId(hitNodeId);
         },
-        [stageRef, stagePos, stageZoom, layout, manualPositions, nodeDims, offsetX, offsetY],
+        [stageRef, stagePos, stageZoom, layout, nodeOverrides, nodeDims, offsetX, offsetY],
     );
 
     const handleFileDragLeave = useCallback(() => {
@@ -1129,7 +1140,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
             let hitNodeId: string | null = null;
             for (const [nodeId, info] of layout) {
                 const pos = (() => {
-                    const manual = manualPositions[nodeId];
+                    const manual = nodeOverrides[nodeId];
                     if (manual) return { x: manual.x + offsetX, y: manual.y + offsetY };
                     return { x: info.x + offsetX, y: info.y + offsetY };
                 })();
@@ -1152,7 +1163,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                 addAttachmentSubNode(hitNodeId, filePath, file.name);
             }
         },
-        [stageRef, stagePos, stageZoom, layout, manualPositions, nodeDims, offsetX, offsetY, pushUndo, addAttachmentSubNode],
+        [stageRef, stagePos, stageZoom, layout, nodeOverrides, nodeDims, offsetX, offsetY, pushUndo, addAttachmentSubNode],
     );
 
     return (
@@ -1367,7 +1378,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                         
                                         // Check bounds
                                         const pos = (() => {
-                                            const manual = manualPositions[otherNodeId];
+                                            const manual = nodeOverrides[otherNodeId];
                                             if (manual) return { x: manual.x + offsetX, y: manual.y + offsetY };
                                             return { x: info.x + offsetX, y: info.y + offsetY };
                                         })();
@@ -1454,7 +1465,7 @@ export function MindMapCanvas({ stageRef, theme }: MindMapCanvasProps) {
                                                 for (const sibId of filteredSiblings) {
                                                     if (sibId === nodeId) continue;
                                                     const sibPos = (() => {
-                                                        const m = manualPositions[sibId];
+                                                        const m = nodeOverrides[sibId];
                                                         if (m) return { x: m.x + offsetX, y: m.y + offsetY };
                                                         const li = layout.get(sibId);
                                                         if (li) return { x: li.x + offsetX, y: li.y + offsetY };

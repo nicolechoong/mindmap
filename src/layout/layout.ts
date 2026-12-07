@@ -268,6 +268,33 @@ function flattenLayout(
     }
 }
 
+interface Bounds {
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+}
+
+function treeBounds(node: LayoutNode, b: Bounds = { minX: Infinity, maxX: -Infinity, minY: Infinity, maxY: -Infinity }): Bounds {
+    b.minX = Math.min(b.minX, node.x);
+    b.maxX = Math.max(b.maxX, node.x + node.width);
+    b.minY = Math.min(b.minY, node.y);
+    b.maxY = Math.max(b.maxY, node.y + node.height);
+    for (const child of node.children) treeBounds(child, b);
+    return b;
+}
+
+function shiftTree(node: LayoutNode, dy: number): void {
+    node.y += dy;
+    for (const child of node.children) shiftTree(child, dy);
+}
+
+/** True if two tree boxes come within `gap` of each other on both axes. */
+function boundsCollide(a: Bounds, b: Bounds, gap: number): boolean {
+    return a.minX < b.maxX + gap && b.minX < a.maxX + gap
+        && a.minY < b.maxY + gap && b.minY < a.maxY + gap;
+}
+
 // ── Public API ────────────────────────────────────────────────────────────
 
 /** Spacing between separate root trees. */
@@ -275,8 +302,22 @@ const TREE_GAP = 60;
 
 /**
  * Compute layout positions for all visible nodes in the mind map.
- * Supports multiple root nodes — each tree is laid out independently
- * and stacked vertically with TREE_GAP spacing.
+ * Supports multiple root nodes — each tree is laid out independently,
+ * then kept clear of the trees before it in `rootIds` order.
+ *
+ * A root's manual position is where it *asks* to be, not a guarantee. A tree
+ * is centred on its root, so a tall branch reaches far above the root node
+ * itself — dragging a root to a spot that looked free used to let its
+ * branches grow into the tree above. Each tree is therefore pushed down,
+ * whole, until its bounding box clears every tree already placed. It is never
+ * pulled up, so the earlier tree is the one that stays put. An auto-placed
+ * root stacks under the previous tree's *actual* bottom, wherever a manual
+ * position put that tree.
+ *
+ * The returned root positions are authoritative: they equal the manual
+ * position whenever nothing collides, and the canvas must render roots from
+ * here rather than from `manualPositions`, or a shifted root would detach
+ * from its own branches.
  */
 export function computeLayout(
     nodes: Record<string, MindMapNode>,
@@ -300,15 +341,34 @@ export function computeLayout(
         }
     }
 
-    // Stack trees vertically
-    let currentY = 0;
     const posRecord = manualPositions || {};
-    for (let i = 0; i < trees.length; i++) {
-        const rootX = posRecord[trees[i].id]?.x ?? 0;
-        computeSubtreeHeight(trees[i], mergedConfig, 0, posRecord, rootX);
-        assignPositions(trees[i], 0, currentY, mergedConfig, posRecord, rootX);
-        flattenLayout(trees[i], result);
-        currentY += trees[i].subtreeHeight + TREE_GAP;
+    const placed: Bounds[] = [];
+    let prevBottom = -TREE_GAP; // first auto-placed tree starts at y = 0
+    for (const tree of trees) {
+        const rootX = posRecord[tree.id]?.x ?? 0;
+        computeSubtreeHeight(tree, mergedConfig, 0, posRecord, rootX);
+        assignPositions(tree, 0, prevBottom + TREE_GAP, mergedConfig, posRecord, rootX);
+
+        // Push down past any earlier tree it collides with. Each shift clears
+        // one tree for good (we only ever move down), so this terminates in
+        // at most placed.length shifts.
+        const bounds = treeBounds(tree);
+        let shifted = true;
+        while (shifted) {
+            shifted = false;
+            for (const other of placed) {
+                if (!boundsCollide(bounds, other, TREE_GAP)) continue;
+                const dy = other.maxY + TREE_GAP - bounds.minY;
+                shiftTree(tree, dy);
+                bounds.minY += dy;
+                bounds.maxY += dy;
+                shifted = true;
+            }
+        }
+
+        placed.push(bounds);
+        prevBottom = bounds.maxY;
+        flattenLayout(tree, result);
     }
 
     return result;

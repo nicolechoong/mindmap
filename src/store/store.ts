@@ -1153,7 +1153,7 @@ export const useMindMapStore = create<MindMapStore>()(
                     subNodeRowHeight: 32,
                     horizontalSpacing: 280, // 200 + 80
                     verticalSpacing: 24,
-                });
+                }, undefined, state.manualPositions);
 
                 let minX = Infinity;
                 let maxX = -Infinity;
@@ -1170,8 +1170,10 @@ export const useMindMapStore = create<MindMapStore>()(
                     forestMinY = Math.min(forestMinY, info.y);
                     forestMaxY = Math.max(forestMaxY, info.y + info.height);
 
-                    // Apply any manual positions if any, otherwise layout position
-                    const manualPos = state.manualPositions[nodeId];
+                    // Non-root manual positions override the layout; roots
+                    // come from the layout, which may have moved them clear of
+                    // another tree (see computeLayout).
+                    const manualPos = state.rootIds.includes(nodeId) ? undefined : state.manualPositions[nodeId];
                     const finalX = manualPos ? manualPos.x : info.x;
                     const finalY = manualPos ? manualPos.y : info.y;
 
